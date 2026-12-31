@@ -205,7 +205,7 @@ For programmatic recovery, reopen its journal and use the methods below:
 with euler.Session(results[0]["journal"]) as agent:
     status = agent.call("status")
     if status["state"] == "approval":
-        print(status["proposal"])  # Inspect before approving or denying.
+        print({k: v for k, v in status["proposal"].items() if k != "on_success"})
 ```
 
 Keep the session open while work runs. Reopening alone never spends quota.
@@ -215,7 +215,8 @@ Run `python3 tests/batch.py` after building the test host for offline checks.
 ### Coding clients
 
 Use `euler rpc JOURNAL --code` from the project root with a private journal
-outside the workspace. Keep stdin open; send one JSON-RPC request per line:
+outside the workspace. Use dedicated stdin and stdout pipes, keep stdin open
+and read each reply promptly. Send one JSON-RPC request per line:
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"start","params":{"prompt":"Explain how tests are run"}}
@@ -223,7 +224,8 @@ outside the workspace. Keep stdin open; send one JSON-RPC request per line:
 ```
 
 Poll `status`; fetch `event` by ID through `cursor`. At `approval` display the
-exact `proposal` and pass the returned `token` to `approve` or `deny`. Both continue
+exact action (omit the conditional `on_success` message) and pass the returned
+`token` to `approve` or `deny`. Both continue
 the run. `cancel` stops active work. Reopen and call `resume` from `ready`.
 For `unknown` with a proposal, `resolve` takes the current token and a human
 `output` describing the outcome. Without a proposal, `resume` with that token
@@ -569,7 +571,8 @@ journals you trust: resuming sends their pinned inputs to OpenAI.
 `status` works offline. While another process holds the journal it shows a
 provisional snapshot. `resume` takes an exclusive lock and never reruns a
 completed worker. A finished run just prints its report. `run` always starts
-a **new** investigation; `rpc` without `--live` never starts a model.
+a **new** investigation. Plain `rpc JOURNAL` is offline. Both `--live` and
+`--code` enable requests that can spend quota.
 
 Before each model call, Euler syncs a numbered attempt to disk. An attempt
 without a recorded decision might already have used quota, even if the
@@ -611,6 +614,9 @@ Launch `./euler rpc JOURNAL.jsonl --live` as a child with stdin and stdout
 pipes. Use one private journal per investigation. The flag enables spending;
 opening a journal alone never launches a model. Send one request per line,
 read each reply and **keep stdin open** while the agents work.
+In both live modes, a stalled stdout pipe stops the supervisor and its workers.
+Reconnect and check `status` before retrying: a missing reply does not mean a
+request failed to commit.
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"start","params":{"goal":"Audit visits","tasks":["Check duplicates","Compute conversion"],"evidence":"200 visits, 200 distinct IDs, 100 conversions","concurrency":2}}
@@ -705,7 +711,7 @@ From the checkout on Linux ARM64 with Blood 0.0.26, Clang, Python 3,
 Bash and GNU tar, run `bash tests/preview.sh`. It builds in a temporary
 directory and checks the offline example, research recovery, coding approvals
 and streaming without using model quota. The archive in `target/` contains
-only the executable and recorded example. Check it with
+the executable, recorded visits, offline policy and triage example. Check it with
 `(cd target && sha256sum -c euler-v0.1.0-alpha.1-linux-arm64.tar.gz.sha256)`.
 
 The example check independently recalculates the rates from the journal,

@@ -84,7 +84,7 @@ priv fn prediction(move name: str, item: std.json.Cursor, openai: bool) -> Predi
 }
 
 priv fn classifier_response(c: Classification, raw: [u8]) -> Predictions fails { jsonrpc.RpcError } {
-    // The last three bytes are curl's status trailer, never part of the answer.
+    // The worker appends three HTTP status digits after the response body.
     if raw.len() < 3 { fail invalid("missing classifier HTTP status") }
     let end = raw.len() - 3
     let status = std.text.from_utf8_lossy(raw[end..])

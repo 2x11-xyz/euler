@@ -1,15 +1,36 @@
 """Exercise conditional edit completion with the real native journal and isolated model."""
 import json
+import os
+import shutil
+import sys
 from pathlib import Path
 import signal
 import subprocess as sp
 import tempfile
 
-from coding import DONE, EDIT, server, setup, start, stopped, verify
+from coding import DONE, EDIT, FIXTURE, read_until, server, setup, start, stopped, terminal, verify
 from rpc import BIN, call
 
 
 FINAL = dict(EDIT, on_success='Changed subtraction to addition. No tests run.')
+
+
+def pane(root, approve):
+    env = setup(root, FINAL)
+    env.update(HERDR_ENV='1', HERDR_BIN_PATH='/usr/bin/true', HERDR_PANE_ID='1', HERDR_SOCKET_PATH='unused')
+    (root / 'euler').symlink_to(FIXTURE)
+    client = root / 'integrations'
+    client.mkdir()
+    for name in ('herdr.py', 'euler.py'):
+        shutil.copy(BIN.parent / 'integrations' / name, client)
+    with terminal(root, env, client / 'herdr.py', 'Fix addition', binary=sys.executable) as (p, fd):
+        preview = read_until(fd, b'Enter to deny:')
+        assert b'a-b' in preview and b'a+b' in preview and FINAL['on_success'].encode() not in preview
+        os.write(fd, b'yes\n' if approve else b'\n')
+        answer = read_until(fd, (FINAL['on_success'] if approve else DONE['answer']).encode())
+        assert (FINAL['on_success'].encode() in answer) == approve
+        assert p.wait(timeout=3) == 0
+    assert ('a+b' in (root / 'work/calc.py').read_text()) == approve
 
 
 def applied(root):
@@ -87,6 +108,9 @@ def uncertain(root):
 if __name__ == '__main__':
     if not __debug__: raise RuntimeError('enable assertions')
     signal.alarm(20)
+    for approve in (False, True):
+        with tempfile.TemporaryDirectory() as temp:
+            pane(Path(temp), approve)
     for case in (applied, lambda r: refused(r, 'denied'), lambda r: refused(r, 'stale'), invalid_target, uncertain):
         with tempfile.TemporaryDirectory() as temp:
             case(Path(temp))

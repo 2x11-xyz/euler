@@ -169,14 +169,14 @@ def legacy_capacity(root):
         call(p, 'prompt', dict(prompt='Another', cursor=done['cursor']), error='journal full')
 
 
-def command(root):
-    setup(root, dict(tool='run', argv=['/not-an-installed-command'], basis='Check the command'))
+def command(root, argv, reason):
+    setup(root, dict(tool='run', argv=argv, basis='Check the command'))
     with server(root) as p:
         start(p)
         grant = stopped(p, 'approval')
         call(p, 'approve', dict(token=grant['token']))
         lost = stopped(p, 'unknown')
-        assert lost['stop_reason'] == 'command_failed'
+        assert lost['stop_reason'] == reason
     with server(root) as p:
         call(p, 'resume', error='unknown tool')
         call(p, 'resolve', dict(token=lost['token'], output='Inspected; nothing changed'))
@@ -197,8 +197,10 @@ if __name__ == '__main__':
     for mode in ('cancel', 'signal', 'eof', 'kill'):
         with tempfile.TemporaryDirectory() as tmp:
             interruption(Path(tmp), mode)
-    with tempfile.TemporaryDirectory() as tmp:
-        command(Path(tmp))
+    for argv, reason in [(['/not-an-installed-command'], 'command_failed'),
+                         ([sys.executable, '-c', 'print("x" * 16384)'], 'command_output_limit')]:
+        with tempfile.TemporaryDirectory() as tmp:
+            command(Path(tmp), argv, reason)
     with tempfile.TemporaryDirectory() as tmp:
         legacy_capacity(Path(tmp))
     print('PASS: durable stop categories, crash uncertainty, replay, cancellation and consent')

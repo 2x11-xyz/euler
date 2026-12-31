@@ -40,7 +40,9 @@ def run(call, prompt):
             status = call('status')
         elif state == 'approval':
             report('blocked')
-            print(json.dumps(status['proposal'], indent=2), flush=True)
+            action = status['proposal']
+            action.pop('on_success', None)
+            print(json.dumps(action, indent=2), flush=True)
             termios.tcflush(sys.stdin, termios.TCIFLUSH)  # Discard typeahead from earlier prompts.
             allow = input('Approve this action? Type yes to allow, Enter to deny: ') == 'yes'
             report('working')

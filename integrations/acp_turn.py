@@ -98,33 +98,41 @@ def render_event(cursor, event, cwd, pending, update):
 
 async def run_turn(session, text, update, ask, options, on_started) -> str:
     """Run a prompt on an open session, leaving transport and cleanup to the caller."""
-    call = session.call
+    async def call(method, **params):
+        # Keep other sessions responsive. Never race cancel against a pending
+        # reply on this session's single-request transport.
+        pending = asyncio.create_task(asyncio.to_thread(session.call, method, **params))
+        try:
+            return await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            await pending
+            raise
 
     pending = None
     try:
-        status = call("status")
+        status = await call("status")
         cursor = status["cursor"]
         if status["state"] == "ready" and cursor == 0:
-            call("start", prompt=text, **options)
+            await call("start", prompt=text, **options)
             on_started()
         elif status["state"] == "complete":
-            call("prompt", prompt=text, cursor=cursor)
+            await call("prompt", prompt=text, cursor=cursor)
         else:
             raise RuntimeError("Session is not ready for a prompt")
 
         while True:
             await asyncio.sleep(.05)
-            status = call("status")
+            status = await call("status")
             while cursor < status["cursor"]:
                 cursor += 1
-                event = call("event", id=cursor)["event"]["Code"]["0"]
+                event = (await call("event", id=cursor))["event"]["Code"]["0"]
                 pending = render_event(cursor, event, session._cwd, pending, update)
             state = status["state"]
             if state == "approval":
                 if not pending or pending["toolCallId"] != str(cursor) or pending["rawInput"] != status["proposal"]:
                     raise RuntimeError("Missing matching proposal")
                 allow = await ask(_public_call(pending))
-                call("approve" if allow is True else "deny", token=status["token"])
+                await call("approve" if allow is True else "deny", token=status["token"])
             elif state == "complete":
                 return "end_turn"
             elif status.get("failure") == _BUDGET:
@@ -134,5 +142,5 @@ async def run_turn(session, text, update, ask, options, on_started) -> str:
                     update(sessionUpdate="agent_message_chunk", content=dict(type="text", text="Stopped: " + status["stop_reason"]))
                 raise RuntimeError("Euler turn did not complete")
     except asyncio.CancelledError:
-        call("cancel")
+        await call("cancel")
         raise

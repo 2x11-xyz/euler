@@ -12,25 +12,25 @@ out=$PWD/target
 mkdir -p "$out"
 work=$(mktemp -d "$out/preview.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-mkdir -p "$work"/{benchmark,examples,tests,target}
+mkdir -p "$work"/{examples,integrations,tests,target}
+cp integrations/*.py "$work/integrations/"
 cp ./*.blood package.lock "$work/"
-cp benchmark/runner.blood "$work/benchmark/"
-cp examples/visits.{json,jsonl} "$work/examples/"
+cp examples/{visits.json,visits.jsonl,visits-policy.json,triage.json} "$work/examples/"
 cp tests/*.py "$work/tests/"
 cd "$work"
 
 blood test
 blood build -o ./euler
 blood build fixture.main -o target/test-host
-for test in visits durability rpc coding turns inline_finish work stops stream; do
+for test in visits durability rpc coding turns inline_finish work stops stream classify delegation context replacements batch acp_agent acp_history; do
     python3 "tests/$test.py"
 done
 
-# Only these two files ship. Exercise the extracted archive, not the build tree.
+# Exercise the extracted archive, not the build tree.
 mkdir -p "$name/examples"
 cp euler "$name/"
-cp examples/visits.jsonl "$name/examples/"
-tar --owner=0 --group=0 --mtime=@0 -czf "$name.tar.gz" "$name"
+cp examples/{visits.jsonl,visits-policy.json,triage.json} "$name/examples/"
+tar --sort=name --owner=0 --group=0 --mtime=@0 -cf - "$name" | gzip -n > "$name.tar.gz"
 sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
 mkdir unpack
 tar -xzf "$name.tar.gz" -C unpack
@@ -40,6 +40,8 @@ welcome=$(env -i PATH='' ./euler)
 printf '%s\n' "$welcome"
 grep -Fq './euler verify examples/visits.jsonl' <<< "$welcome"
 env -i PATH='' ./euler verify examples/visits.jsonl
+env -i PATH='' ./euler evaluate examples/visits.jsonl examples/visits-policy.json |
+    python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["action"] != "abstain")'
 env -i PATH='' ./euler -h > short-help
 env -i PATH='' ./euler --help | cmp short-help -
 mkdir "$work/home"

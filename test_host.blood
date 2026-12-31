@@ -3,7 +3,6 @@ namespace euler
 // Only this test entrypoint resolves the deterministic wire fixture on PATH.
 priv fn fixture_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.os.Libc, Metadata, TerminalInput } fails { std.sys.IoError } {
     let args = std.os.args()
-    if args.len() == 2 && args[0] == "--live" { return cell_cli("responses")? }
     cli("responses", args)?
 }
 

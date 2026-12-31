@@ -57,6 +57,9 @@ priv fn manual(mut h: Ledger, req: jsonrpc.RequestView, mut out: jsonrpc.ResultW
     if req.method_eq("submit") {
         let p = req.decode_params<Plan>()?
         if p.provider.is_some() { fail invalid("use start with rpc JOURNAL.jsonl --live") }
+        check_sensitive(p.key)?
+        check_sensitive(p.goal)?
+        for task in p.tasks { check_sensitive(task)? }
         if !h.entries.is_empty() {
             if plan(h)? != p { fail invalid("journal already belongs to another plan") }
             out.u64(1)
@@ -64,15 +67,22 @@ priv fn manual(mut h: Ledger, req: jsonrpc.RequestView, mut out: jsonrpc.ResultW
             out.u64(append(mut h, .Submit(move p))?)
         }
     } else if req.method_eq("dispatch") {
-        out.value(dispatch(mut h, req.decode_opt_params<Shared>()?)?)
+        let shared = req.decode_opt_params<Shared>()?
+        if shared is .Some(s) { check_sensitive(s.evidence)? }
+        out.value(dispatch(mut h, move shared)?)
     } else if req.method_eq("observe") {
-        out.u64(append(mut h, .Observe(req.decode_params<Observation>()?))?)
+        let observation = req.decode_params<Observation>()?
+        check_sensitive(observation.text)?
+        out.u64(append(mut h, .Observe(move observation))?)
     } else if req.method_eq("snapshot") {
         if dispatched(h) { fail invalid("use dispatch instead of manual snapshots") }
         let id = append(mut h, .Snapshot(req.decode_params<Snapshot>()?))?
         out.value(input(h, id)?)
     } else {
-        out.u64(append(mut h, .Decide(req.decode_params<Decision>()?))?)
+        let decision = req.decode_params<Decision>()?
+        check_sensitive(decision.claim)?
+        check_sensitive(decision.basis)?
+        out.u64(append(mut h, .Decide(move decision))?)
     }
 }
 
@@ -93,6 +103,26 @@ priv fn send_reply(move response: Option<std.bytes.Bytes>) needs { std.sys.Stdio
     std.sys.Stdio.write_out(reply.view_of())?
 }
 
+// A stalled client must not keep approved commands or provider jobs alive.
+// One reply at a time, bounded even if the reader only drains a trickle.
+priv fn live_reply(move response: Option<std.bytes.Bytes>)
+    needs { std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { std.sys.IoError, jsonrpc.RpcError } {
+    let .Some(reply) = move response else { return }
+    reply.push_byte('\n')
+    let started = std.sys.Clock.now()
+    let writable = std.os.poll_batch(1, std.os.POLLOUT)
+    let at: u64 = 0
+    while at < reply.len() {
+        if std.sys.Clock.now() - started >= 1_000_000_000 || (std.os.Libc.poll(mut writable, std.ffi.CNfds.from_u64(1), 500) ?? 0) != 1 {
+            fail invalid("RPC reply timed out; drain stdout and reconnect")
+        }
+        // Linux PIPE_BUF: an atomic write either succeeds or fails without waiting.
+        let end = if reply.len() - at > 4096 { at + 4096 } else { reply.len() }
+        std.sys.Stdio.write_out_no_sigpipe(reply.view_range(at, end))?
+        at = end
+    }
+}
+
 // No Process capability on the offline path, even for a live journal.
 priv fn offline_rpc(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, jsonrpc.RpcError } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 384)?
@@ -110,6 +140,13 @@ priv fn live_rpc(path: str, program: str, code: bool) -> u8
     let c = Control { log: restore(fd, path, true)?, live_key: .Some("euler-${std.sys.Clock.wall().ns}"),
         classifier_keys: if code { [] } else { classifier_keys() }, code_root: if code { workspace_id()? } else { "" } }
     if !c.log.entries.is_empty() && code != coding(c.log) { fail invalid("journal does not match RPC mode") }
+    let st = std.sys.zero_stat()
+    if (std.os.Libc.fstat(1, mut st) ?? -1) != 0 || (std.sys.stat_mode(st) & 0xf000) != 0x1000 {
+        fail invalid("live RPC requires a pipe for stdout")
+    }
+    let flags = std.os.Libc.fcntl(1, std.os.F_GETFL, 0) catch { std.os.Errno { .. } => fail invalid("cannot read RPC pipe flags") }
+    std.os.fcntl_nonblocking(1, true) catch { std.os.Errno { .. } => fail invalid("cannot configure RPC stdout") }
+    defer { let _ = std.os.Libc.fcntl(1, std.os.F_SETFL, flags) ?? -1 }
     let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
     defer std.sys.SignalWatcher.close(move signals)?
     let poll = std.sys.Poll.open()?
@@ -142,7 +179,7 @@ priv fn live_rpc(path: str, program: str, code: bool) -> u8
                 c.authenticated = program != SELF || signed_in()
                 let reply = handle(mut c, fd, frame)?
                 if !c.running && !jobs.is_empty() { stop_all(std.mem.replace(mut jobs, Vec.new_linear<Job>())) }
-                send_reply(move reply)?
+                live_reply(move reply)?
             })?
             chunk.clear()
         }

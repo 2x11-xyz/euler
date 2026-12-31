@@ -1,4 +1,5 @@
 """Exercise the actual stdio server and isolated provider processes. Never uses quota."""
+import fcntl
 import json
 import os
 import signal
@@ -172,6 +173,47 @@ def disconnect(root, sig):
         assert call(p, 'status')['exhausted'] and not children(p)
 
 
+def stalled_reader(root):
+    offline(root, 1, 2)
+    with server(root) as p:
+        fcntl.fcntl(p.stdout, fcntl.F_SETPIPE_SZ, 4096)
+        evidence = 'a' * 16000
+        call(p, 'start', dict(SPEC, evidence=evidence))
+        until(lambda: len(children(p)) == 2)
+        pids = children(p)
+        assert call(p, 'event', {'id': 2})['event']['Share']['0']['evidence'] == evidence
+        p.stdin.write(b'{"jsonrpc":"2.0","method":"event","params":{"id":2},"id":7}\n')
+        p.stdin.flush()
+        assert p.wait(timeout=3) == 1
+        assert all(not Path('/proc', pid).exists() for pid in pids)
+    with server(root) as p:
+        assert call(p, 'status')['retry_token'] and not children(p)
+
+
+def redact_manual(root):
+    secret = 'Bearer seeded-token'
+    plan = dict(key='offline', goal='Count', tasks=['Audit'], concurrency=1)
+    with server(root, False) as p:
+        assert call(p, 'status')['cursor'] == 0
+
+        def reject(method, params):
+            journal = root / 'events'
+            before = journal.read_bytes()
+            call(p, method, params, error='credential')
+            assert journal.read_bytes() == before
+        for field in ('key', 'goal', 'tasks'):
+            reject('submit', plan | {field: [secret] if field == 'tasks' else secret})
+        assert call(p, 'submit', plan) == 1
+        reject('dispatch', dict(evidence=secret))
+        reject('observe', dict(agent=1, text=secret))
+        assert call(p, 'observe', dict(agent=1, text='redacted')) == 2
+        call(p, 'snapshot', dict(agent=1, visible=[2]))
+        decision = dict(call_id=3, kind='conclusion', claim='Found', basis='Read', refs=[2], terminal=True)
+        for field in ('claim', 'basis'):
+            reject('decide', decision | {field: secret})
+        assert call(p, 'decide', decision) == 4
+
+
 def boundaries(root):
     other = root / 'other'
     other.mkdir()
@@ -214,6 +256,9 @@ if __name__ == '__main__':
     if not __debug__:
         raise RuntimeError('enable assertions')
     signal.alarm(30)
+    for case in (stalled_reader, redact_manual):
+        with tempfile.TemporaryDirectory() as tmp:
+            case(Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         lifecycle(Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
