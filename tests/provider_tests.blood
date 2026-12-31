@@ -85,14 +85,15 @@ test "coding starts with just the task and an unsigned budget" {
 }
 
 test "conditional answers require a current edit contract and usable text" {
-    for pinned in [CODE_SYSTEM, inline_system(), code_system()] {
+    for pinned in [CODE_SYSTEM, inline_system(), code_system(), code_system(true)] {
         let log = Ledger {}
         let profile = coding_profile(RESPONSE_MODEL, THINKING, .None, pinned)?
-        let _ = append(mut log, .Code(.Begin { key: "k", root: "work", prompt: "fix", profile, work: .None }))?
+        let autonomous: Option<bool> = if pinned == code_system(true) { .Some(true) } else { .None }
+        let _ = append(mut log, .Code(.Begin { key: "k", root: "work", prompt: "fix", profile, work: .None, autonomous }))?
         let action = Action { tool: "edit", path: "a", after: "new", basis: "create", on_success: "Created a" }
         assert (try check_action(log, action)).is_err() == (pinned == CODE_SYSTEM)
         let batch = Action { tool: "edit", path: "a", before: "old", after: "new", basis: "replace", more: [Replacement { before: "remove" }] }
-        assert (try check_action(log, batch)).is_err() == (pinned != code_system())
+        assert (try check_action(log, batch)).is_err() == (pinned == CODE_SYSTEM || pinned == inline_system())
         action.on_success = "   "
         assert (try check_action(log, action)).is_err()
         assert (try check_action(log, Action { tool: "read", path: "a", basis: "inspect", on_success: "Done" })).is_err()
@@ -102,7 +103,7 @@ test "conditional answers require a current edit contract and usable text" {
 test "edit batches reject creation, non-edits, empty or unchanged snippets and overflow" {
     let log = Ledger {}
     let profile = coding_profile(RESPONSE_MODEL, THINKING, .None)?
-    let _ = append(mut log, .Code(.Begin { key: "k", root: "work", prompt: "fix", profile, work: .None }))?
+    let _ = append(mut log, .Code(.Begin { key: "k", root: "work", prompt: "fix", profile, work: .None, autonomous: .None }))?
     let a = Action { tool: "edit", path: "a", after: "new", basis: "create", more: [Replacement { before: "b" }] }
     assert (try check_action(log, a)).is_err()
     a.tool = "read"

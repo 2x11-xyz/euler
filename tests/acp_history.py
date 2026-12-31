@@ -113,11 +113,53 @@ def check_cards(root):
     assert updates[-1]['status'] == 'failed'
 
 
+def autonomous(root):
+    final = dict(EDIT, on_success='Fixed addition.')
+    run = dict(tool='run', argv=['python3', '-c', 'from calc import add; print(add(2,3))'], basis='Check sum')
+    env = setup(root, final, run)
+    work = root / 'work'
+    script = adapter(root)
+    params = dict(cwd=str(work), mcpServers=[])
+
+    def prompt(request, text, action, output):
+        result, updates = request('session/prompt', sessionId=sid, prompt=[dict(type='text', text=text)])
+        assert result == dict(stopReason='end_turn')
+        cards = [u for u in updates if 'toolCallId' in u]
+        assert [c['status'] for c in cards] == ['pending', 'in_progress', 'completed']
+        proposal, _, terminal = cards
+        number = proposal['toolCallId']
+        assert all(c['toolCallId'] == number for c in cards)
+        assert proposal['rawInput'] == action
+        assert terminal['content'][:-1] == proposal['content']
+        assert terminal['content'][0]['content']['text'] == f"Why #{number}: {action['basis']}"
+        assert terminal['content'][-1]['content']['text'].startswith('Result: ' + output)
+        return [u for u in updates if u['sessionUpdate'] != 'config_option_update']
+
+    with client(script, work, env) as request:
+        sid = request('session/new', **params)['sessionId']
+        first = prompt(request, 'Fix addition', EDIT, 'edited calc.py')
+        assert final['on_success'] not in json.dumps(first[:-1])
+        assert first[-1] == message('agent', f"{final['on_success']}\n\nWhy #{first[0]['toolCallId']}: {EDIT['basis']}")
+    # A review-only host can display history, but must not resume automatic work.
+    with client(script, work, dict(env, EULER_ASK='1')) as request:
+        _, replay = request('session/load', sessionId=sid, **params)
+        assert replay == [message('user', 'Fix addition'), *first]
+        request('session/prompt', sessionId=sid, prompt=[dict(type='text', text='Check it')], reject=True)
+    with client(script, work, env) as request:
+        _, history = request('session/load', sessionId=sid, **params)
+        assert history == replay
+        second = prompt(request, 'Check it', run, 'exit 0\n5')
+        _, history = request('session/load', sessionId=sid, **params)
+        assert history == [*replay, message('user', 'Check it'), *second]
+    assert len((root / 'calls').read_text().splitlines()) == 3
+
+
 def exercise(root):
     check_cards(root)
     read = dict(tool='read', path='calc.py', basis='Check file')
     final = dict(EDIT, more=[dict(before='def add', after='def plus')], on_success='Changed subtraction to addition.')
     env = setup(root, EDIT, DONE, EDIT, dict(DONE, answer='Fixed.'), *[read] * 15, DONE, final, DONE, final)
+    env['EULER_ASK'] = '1'
     (root / '.local/share/euler/runs').mkdir(parents=True)
     (root / '.local/share/euler/runs').chmod(0o755)
     script = adapter(root)
@@ -273,6 +315,8 @@ def exercise(root):
 if __name__ == '__main__':
     if not __debug__: raise RuntimeError('enable assertions')
     signal.alarm(30)
+    with tempfile.TemporaryDirectory() as tmp:
+        autonomous(Path(tmp).resolve())
     with tempfile.TemporaryDirectory() as tmp:
         exercise(Path(tmp).resolve())
     print('PASS: ACP history restart, scope, privacy, replay, continuation and budget')

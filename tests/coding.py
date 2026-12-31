@@ -47,9 +47,9 @@ def setup(root, *actions, model='gpt-6.3-astra', thinking='high', per_session=Fa
 
 
 @contextmanager
-def server(root, cwd=None, mode='--code'):
+def server(root, cwd=None, mode='--code', **env):
     with sp.Popen([FIXTURE, 'rpc', root / 'journal.jsonl', mode], cwd=cwd or root / 'work',
-                  env=dict(PATH=str(root), HOME=str(root)), stdin=sp.PIPE, stdout=sp.PIPE) as p:
+                  env=dict(PATH=str(root), HOME=str(root), **env), stdin=sp.PIPE, stdout=sp.PIPE) as p:
         try:
             yield p
         finally:
@@ -65,7 +65,7 @@ def stopped(p, state):
 
 
 def start(p):
-    assert call(p, 'start', {'prompt': 'Fix addition'})['running']
+    assert call(p, 'start', {'prompt': 'Fix addition', 'ask': True})['running']
 
 
 def verify(root, *tokens):
@@ -231,33 +231,43 @@ def metadata(root):
         assert 'extended attributes' in history[1]['output']
 
 
-def uncertain(root, cancel):
+def uncertain(root, cancel, automatic=False):
     setup(root, dict(tool='run', argv=['python3', '-c',
           "import time;open('count','a').write('1');time.sleep(3)"], basis='Write once'))
     count = root / 'work/count'
     with server(root) as p:
-        start(p)
-        proposal = stopped(p, 'approval')
-        call(p, 'approve', {'token': proposal['token']})
+        if automatic:
+            call(p, 'start', dict(prompt='Write once'))
+        else:
+            start(p)
+            proposal = stopped(p, 'approval')
+            call(p, 'approve', {'token': proposal['token']})
         until(lambda: count.exists() and count.read_text() == '1')
         if cancel:
             assert call(p, 'cancel')['state'] == 'unknown'
         else:
             p.kill()
+    events = [json.loads(row)['event']['Code']['0'] for row in (root / 'journal.jsonl').read_bytes().splitlines()]
+    started = events[-2 if cancel else -1]['Started']
+    if automatic:
+        assert started['automatic'] is True
+    else:
+        assert started['token'] == proposal['token']
     with server(root) as p:
         s = stopped(p, 'unknown')
-        assert s['proposal']['tool'] == 'run' and s['token'] != proposal['token']
+        assert s['proposal']['tool'] == 'run' and s['token'] != started['token']
         if cancel:
             assert s['stop_reason'] == 'cancelled'
         else:
             assert s.get('stop_reason', 'unknown') == 'unknown'
         call(p, 'resume', error='unknown tool')
-        call(p, 'approve', {'token': proposal['token']}, error='pending')
+        call(p, 'approve', {'token': started['token']}, error='pending')
+        assert count.read_text() == '1' and call(p, 'status') == s
         note = 'File inspected.\n\u2066One write.\u2069'
         call(p, 'resolve', {'token': s['token'], 'output': note})
         stopped(p, 'complete')
         assert count.read_text() == '1'
-    report = verify(root, proposal['token'], s['token'])
+    report = verify(root, started['token'], s['token'])
     assert 'Human resolution: ' + json.dumps(note) in report
     assert 'Observed:' not in report and '\u2066' not in report and '\u2069' not in report
 
@@ -308,6 +318,7 @@ def conversation(root):
     first = dict(EDIT, on_success='Fixed "add".\nNo tests run.')
     unsafe = dict(DONE, answer='Never print \x1b[2J or \u202e literally.')
     env = setup(root, first, unsafe)
+    env['EULER_ASK'] = '1'
     with terminal(root, env) as (p, fd):
         read_until(fd, b'> ')
         os.write(fd, b'Fix addition\nnot consent\n')
@@ -335,6 +346,9 @@ def conversation(root):
 
 def no_task(root):
     env = setup(root)
+    with terminal(root, dict(env, EULER_ASK='typo')) as (p, fd):
+        assert b'Enter a task' not in read_until(fd, b'EULER_ASK')
+        assert p.wait(timeout=3) == 1
     with terminal(root, env, binary=BIN) as (p, fd):
         assert b'euler login' in read_until(fd, b'--help')
         assert p.wait(timeout=3) == 0
@@ -350,6 +364,7 @@ def no_task(root):
 
 def pause(root):
     env = setup(root, EDIT)
+    env['EULER_ASK'] = '1'
     with terminal(root, env) as (p, fd):
         read_until(fd, b'> ')
         os.write(fd, b'Fix addition\n')
@@ -362,12 +377,35 @@ def pause(root):
     assert 'a-b' in (root / 'work/calc.py').read_text()
 
 
+def automatic_cli(root):
+    command = dict(tool='run', argv=['python3', '-c', 'from calc import add; print(add(2,3))'], basis='Verify fix')
+    env = setup(root, EDIT, command)
+    run = sp.run([FIXTURE, 'Fix addition'], cwd=root / 'work', env=env, stdin=sp.DEVNULL,
+                 capture_output=True, check=True, timeout=5)
+    assert json.loads(run.stdout) == DONE['answer']
+    assert run.stderr.index(b'edit: "Addition subtracts"') < run.stderr.index(b'run: "Verify fix"')
+    assert b'approve' not in run.stderr and b'approval' not in run.stderr
+    assert 'a+b' in (root / 'work/calc.py').read_text()
+    history = json.loads((root / 'calls').read_bytes().splitlines()[-1])['history']
+    assert history[-2] == command and 'exit 0\n5' in history[-1]['output']
+
+
+def failed_actions(root):
+    command = dict(tool='run', argv=['python3', '-c', 'print(chr(27)); exit(9)'], basis='Verify')
+    env = setup(root, dict(EDIT, before='missing'), command)
+    run = sp.run([FIXTURE, 'Check'], cwd=root / 'work', env=env, stdin=sp.DEVNULL,
+                 capture_output=True, check=True, timeout=5)
+    assert b'Result: "Edit refused:' in run.stderr and b'Result: "exit 9"' in run.stderr
+    assert b'\x1b' not in run.stderr and 'a-b' in (root / 'work/calc.py').read_text()
+
+
 def cli(root, reverse=False):
     batch = dict(EDIT, more=[dict(before='def add', after='def plus')])
     env = setup(root, batch, model='gpt-6.2-sol', thinking='low')
     flags = (['--thinking', 'low', '--model', 'openai/gpt-6.2-sol'] if reverse else
              ['--model', 'gpt-6.2-sol', '--thinking', 'low'])
-    run = sp.run([FIXTURE, *flags, 'Fix addition'], cwd=root / 'work', env=env, capture_output=True, input=b'yes\n')
+    run = sp.run([FIXTURE, *flags, 'Fix addition'], cwd=root / 'work', env=dict(env, EULER_ASK='1'),
+                 capture_output=True, input=b'yes\n')
     assert run.returncode == 1 and b'approval' in run.stderr and b'a-b' in (root / 'work/calc.py').read_bytes(), run
     journal, = root.glob('.local/share/euler/runs/*.jsonl')
     assert journal.stat().st_mode & 0o777 == 0o600
@@ -399,11 +437,12 @@ def invalid_selection(root):
 if __name__ == '__main__':
     if not __debug__: raise RuntimeError('enable assertions')
     signal.alarm(30)
-    for case in (workflow, retry, cli, lambda r: cli(r, True), no_task, pause, conversation,
+    for case in (workflow, retry, automatic_cli, failed_actions, cli, lambda r: cli(r, True), no_task, pause, conversation,
                  invalid_selection, metadata, edit_locks, detector_source, budget,
                  lambda r: blocked(r, False), lambda r: blocked(r, True),
                  lambda r: changed_target(r, True), lambda r: changed_target(r, False),
-                 lambda r: uncertain(r, True), lambda r: uncertain(r, False)):
+                 lambda r: uncertain(r, True), lambda r: uncertain(r, False),
+                 lambda r: uncertain(r, False, automatic=True)):
         with tempfile.TemporaryDirectory() as temp:
             case(Path(temp))
     print('PASS: code CLI/RPC, scope, evidence, stale permissions, denial, cancel, SIGKILL, retry and manual resolution')

@@ -279,6 +279,7 @@ priv fn search_dir(dir: std.os.Fd, prefix: str, query: str, depth: u64, mut resu
         if st.kind is .Dir {
             let child = workspace_child(dir, full, st) ?? continue
             defer std.sys.Fs.close_quiet(move child)
+            if query.is_empty() { result.output.push("$path/\n") }
             search_dir(child, path, query, depth + 1, mut result) ?? continue
         } else if st.kind is .File && st.nlink == 1 {
             if query.is_empty() {
@@ -310,6 +311,7 @@ priv fn file_action(a: Action, expected: str = "") -> str
         let depth = if a.path.is_empty() { 0u64 } else { std.bytes.count_byte(a.path, 47) + 1 }
         search_dir(dir, a.path, a.query, depth, mut result)?
         if result.truncated { result.output.push("[truncated]\n") }
+        if a.query.is_empty() && result.output.is_empty() { return "No visible files or directories." }
         check_sensitive(result.output, .Source)?
         return workspace_output(move result.output)
     }

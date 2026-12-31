@@ -1,5 +1,7 @@
 """Exercise ACP v1 over real stdio with the offline coding provider."""
+import asyncio
 import json
+import os
 from pathlib import Path
 import shutil
 import signal
@@ -7,7 +9,10 @@ import subprocess as sp
 import sys
 import tempfile
 
+from unittest.mock import patch
+
 from coding import DONE, EDIT, FIXTURE, setup
+from rpc import until
 
 
 def adapter(root):
@@ -46,6 +51,7 @@ def exercise(root, cancel):
     edit = {'session': dict(tool='edit', path='new.py', after='x = 1\n', basis='Create'),
             'permission': dict(tool='edit', path='calc.py', before='a-b', basis='Remove')}.get(cancel, EDIT)
     env = setup(root, edit, DONE, EDIT, **selection)
+    env['EULER_ASK'] = '1'
     work = root / 'work'
     source = work / 'calc.py'
     original = source.read_text()
@@ -186,9 +192,51 @@ def exercise(root, cancel):
         assert len((root / 'calls').read_text().splitlines()) == 1
 
 
+def cancel_after_write(root, running):
+    command = dict(tool='run', basis='Write once', argv=[sys.executable, '-c',
+                   "import time; open('count','a').write('1'); time.sleep(10)"])
+    env = setup(root, command if running else dict(EDIT, on_success='Changed addition.'))
+    env['EULER_ASK'] = '0'
+    sys.path.insert(0, str(FIXTURE.parents[1] / 'integrations'))
+    try:
+        from acp_turn import run_turn
+        import euler
+    finally:
+        sys.path.pop(0)
+    updates = []
+
+    count = root / 'work/count'
+    with patch.dict(os.environ, env), patch.object(euler, 'EULER', FIXTURE), euler.Session(cwd=root / 'work') as session:
+        def cancel_before_poll():
+            # The native worker progresses independently of the editor loop.
+            if running:
+                until(lambda: count.exists() and count.read_text() == '1')
+            else:
+                until(lambda: session.call('status')['state'] == 'complete')
+            asyncio.current_task().cancel()
+
+        try:
+            asyncio.run(run_turn(session, 'Fix addition', lambda **u: updates.append(u),
+                                 None, {}, cancel_before_poll))
+        except asyncio.CancelledError:
+            pass
+        else:
+            raise AssertionError('cancellation was lost')
+    cards = [u for u in updates if 'toolCallId' in u]
+    assert [u['status'] for u in cards] == ['pending', 'in_progress', 'failed' if running else 'completed']
+    result = cards[-1]['content'][-1]['content']['text']
+    if running:
+        assert 'Outcome unknown' in result and count.read_text() == '1'
+    else:
+        assert 'a+b' in (root / 'work/calc.py').read_text() and result == 'Result: edited calc.py'
+
+
 if __name__ == '__main__':
     if not __debug__: raise RuntimeError('enable assertions')
     signal.alarm(30)
+    for running in (False, True):
+        with tempfile.TemporaryDirectory() as tmp:
+            cancel_after_write(Path(tmp).resolve(), running)
     for cancel in (False, 'session', 'permission'):
         with tempfile.TemporaryDirectory() as tmp:
             exercise(Path(tmp).resolve(), cancel)

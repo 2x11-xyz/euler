@@ -1,4 +1,6 @@
 """Atomic exact edits across approvals, journal replay, stale versions and failure."""
+import fcntl
+import json
 from pathlib import Path
 import signal
 import subprocess as sp
@@ -28,6 +30,38 @@ def applied(root):
     journal = root / 'journal.jsonl'
     journal.write_text(journal.read_text().replace('def plus', 'def other'))
     assert sp.run([BIN, 'verify', journal], capture_output=True).returncode != 0
+
+
+def interrupted_proposal(root, stale):
+    setup(root, BATCH, DONE)
+    source = root / 'work/calc.py'
+    original = source.read_text()
+    # Hold the file lock so generating a native proposal doesn't replace its target.
+    with source.open() as target, server(root) as p:
+        fcntl.flock(target, fcntl.LOCK_EX)
+        call(p, 'start', dict(prompt='Fix addition'))
+        assert stopped(p, 'complete')['answer'] == DONE['answer']
+    journal = root / 'journal.jsonl'
+    rows = journal.read_bytes().splitlines(keepends=True)
+    assert json.loads(rows[2])['event']['Code']['0']['Proposal']['action'] == BATCH
+    journal.write_bytes(b''.join(rows[:3]))  # Lost power before Started.
+    if stale:
+        source.write_text('# changed\n' + original)
+    expected = source.read_text()
+    with server(root) as p:
+        ready = stopped(p, 'ready')
+        assert ready['proposal'] == BATCH and 'token' not in ready and source.read_text() == expected
+        offline = sp.run([BIN, 'status', journal], capture_output=True, check=True)
+        assert b'Not started' in offline.stdout and b'def plus' in offline.stderr
+        call(p, 'resume')
+        done = stopped(p, 'complete')
+        if stale:
+            assert done['answer'] == DONE['answer'] and source.read_text() == expected
+        else:
+            assert done['attempts'] == 1 and done['answer'] == BATCH['on_success']
+            assert source.read_text() == 'def plus(a,b): return a+b\n'
+        assert call(p, 'resume') == done
+    assert verify(root).count('Started automatically') == 1
 
 
 def refused(root, before, mode):
@@ -66,7 +100,7 @@ def budget(root):
 if __name__ == '__main__':
     if not __debug__: raise RuntimeError('enable assertions')
     signal.alarm(20)
-    for case in (applied, budget):
+    for case in (applied, budget, lambda r: interrupted_proposal(r, False), lambda r: interrupted_proposal(r, True)):
         with tempfile.TemporaryDirectory() as tmp:
             case(Path(tmp))
     for text, mode in [('a-b', 'approve'), ('return a', 'approve'), ('a', 'approve'), ('missing', 'approve'),

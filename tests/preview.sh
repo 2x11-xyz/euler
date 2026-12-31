@@ -7,16 +7,17 @@ if [[ $(uname -sm) != 'Linux aarch64' ]]; then
     exit 1
 fi
 
-name=euler-v0.1.0-alpha.1-linux-arm64
+name=euler-v0.1.0-alpha.2-linux-arm64
 out=$PWD/target
 mkdir -p "$out"
 work=$(mktemp -d "$out/preview.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work"/{examples,integrations,tests,target}
 cp integrations/*.py "$work/integrations/"
-cp ./*.blood package.lock "$work/"
+cp package.blood package.lock "$work/"
+cp -R src "$work/"
 cp examples/{visits.json,visits.jsonl,visits-policy.json,triage.json} "$work/examples/"
-cp tests/*.py "$work/tests/"
+cp tests/*.blood tests/*.py "$work/tests/"
 cd "$work"
 
 blood test
@@ -35,7 +36,7 @@ sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
 mkdir unpack
 tar -xzf "$name.tar.gz" -C unpack
 cd "unpack/$name"
-test "$(env -i PATH='' ./euler --version)" = 'Euler v0.1.0-alpha.1'
+test "$(env -i PATH='' ./euler --version)" = 'Euler v0.1.0-alpha.2'
 welcome=$(env -i PATH='' ./euler)
 printf '%s\n' "$welcome"
 grep -Fq './euler verify examples/visits.jsonl' <<< "$welcome"

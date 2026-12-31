@@ -103,9 +103,17 @@ priv fn run_code(mut c: Control, fd: std.os.Fd, program: str)
             persist_stop(mut c, fd, "interrupted")?
             fail invalid("coding run interrupted; inspect status before resuming")
         }
+        if jobs.is_empty() {
+            if step(c.log)? is .Proposal { action, .. } { show_action(action) }
+            else if step(c.log)? is .Started { automatic: .Some(true), .. } &&
+                step(c.log, 1)? is .Proposal { action, .. } { show_action(action) }
+        }
         advance_code(mut c, fd, mut jobs, cmd, mut wait)?
-        if step(c.log)? is .Proposal { action, .. } && !needs_consent(action) && action.tool != "finish" {
-            std.sys.Stdio.eprintln("${action.tool}: ${quoted(action.basis)}")
+        if step(c.log)? is .Result { output, .. } && (step(c.log, 1)? is .Started { .. } ||
+            (step(c.log, 1)? is .Proposal { action, .. } && action.tool == "edit")) {
+            // Report the write or exit status, not the command's private output.
+            let end = output.find("\n") ?? output.len()
+            std.sys.Stdio.eprintln("  Result: ${quoted(output[..end])}")
         }
     }
 }
@@ -113,7 +121,7 @@ priv fn run_code(mut c: Control, fd: std.os.Fd, program: str)
 priv fn code_cli(mut c: Control, fd: std.os.Fd, program: str, retry: bool)
     -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, Metadata, TerminalInput }
     fails { std.sys.IoError, jsonrpc.RpcError } {
-    if !c.running && !code_finished(c.log) { check_workspace(c.log, c.code_root)? }
+    if !c.running && !code_finished(c.log) { check_workspace(c)? }
     let initial = c.log.entries.len()
     loop {
         if c.running { run_code(mut c, fd, program)? }
@@ -133,7 +141,7 @@ priv fn code_cli(mut c: Control, fd: std.os.Fd, program: str, retry: bool)
         }
         if state.stop_reason is .Some(reason) { std.sys.Stdio.eprintln("Stopped: $reason") }
         let before = c.log.entries.len()
-        if state.proposal is .Some(action) {
+        if state.state != "ready" && state.proposal is .Some(action) {
             show_action(action)
             let .Some(token) = state.token else { fail invalid("missing consent token") }
             if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) {
