@@ -1,0 +1,91 @@
+namespace euler
+
+test "workspace batches swap adjacent originals out of order and allow deletion" {
+    let a = Action { tool: "edit", basis: "test", before: "right", after: "left", more: [
+        Replacement { before: "end" },
+        Replacement { before: "left", after: "right" },
+    ] }
+    assert replaced("<leftright>end!", a)? == "<rightleft>!"
+}
+
+test "workspace batches reject ambiguous, overlapping and missing originals" {
+    for before in ["aa", "bcaaa", "new"] {
+        let a = Action { tool: "edit", basis: "test", before: "abc", after: "new",
+            more: [Replacement { before: before.clone() }] }
+        let refused: Option<str> = try replaced("abcaaa", a)
+        assert refused.is_none()
+    }
+}
+
+test "workspace batches bound the final size after deletions" {
+    let a = Action { tool: "edit", basis: "test", before: "a", after: std.text.repeat("x", FILE_LIMIT),
+        more: [Replacement { before: "b" }] }
+    assert replaced("ab", a)?.len() == FILE_LIMIT
+    let oversized: Option<str> = try replaced("abc", a)
+    assert oversized.is_none()
+}
+
+test "workspace edits bind the full source, reject overlaps and preserve executable bits" {
+    provide { std.sys.SystemFs, std.os.Libc, Metadata } {
+        let (pid, seed) = std.sys.Fs.temp_seed("workspace-edit")
+        let dir = "workspace-edit-$pid-$seed"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let path = "$dir/task"
+        let a = Action { tool: "edit", basis: "test", path: path.clone(), after: "aaa\nold\n" }
+        let absent = file_version(path)?
+        let _ = file_action(a, absent)?
+        let refused = try { let _ = file_action(a, absent)?; false } catch {
+            jsonrpc.RpcError { message, .. } => message.contains("changed"),
+            _ => ?,
+        }
+        assert refused
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 488)?
+        let base = file_version(path)?
+        a.before = "aa"
+        a.after = "new"
+        let ambiguous: Option<str> = try file_action(a, base)
+        assert ambiguous.is_none()
+        a.before = "old"
+        std.sys.Fs.write(path, std.bytes.of_str("edited\nold\n"))?
+        let stale: Option<str> = try file_action(a, base)
+        assert stale.is_none()
+        let _ = file_action(a, file_version(path)?)?
+        assert std.sys.Fs.read_text(path)? == "edited\nnew\n"
+        assert (std.sys.Fs.stat(path)?.mode & 511) == 488
+    }
+}
+
+test "workspace search and direct reads refuse aliases, hidden files and sensitive contents" {
+    provide { std.sys.SystemFs, std.os.Libc, Metadata } {
+        let (pid, seed) = std.sys.Fs.temp_seed("workspace-read")
+        let dir = "workspace-read-$pid-$seed"
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        std.sys.Fs.create_dir_mode("$dir/src", 448)?
+        let path = "$dir/src/code"
+        std.sys.Fs.write(path, std.bytes.of_str("first\nsecond [x]\n"))?
+        std.sys.Fs.symlink("src", "$dir/alias")?
+        std.sys.Fs.symlink("src/code", "$dir/copy")?
+        for leaf in [".hidden", "session.json", "trace.JSONL", "KEY.PEM", "linked"] {
+            std.sys.Fs.write("$dir/$leaf", std.bytes.of_str("second [x]"))?
+        }
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$dir/linked"), std.path.OsPath.from_str("$dir/twin"))?
+        let scheme = "Bearer "
+        std.sys.Fs.write("$dir/data", std.bytes.of_str("second [x]\n${scheme}example"))?
+        for leaf in ["alias/code", "copy", ".hidden", "session.json", "trace.JSONL", "KEY.PEM", "linked", "data", "src/../src/code", "src//code"] {
+            let version: Option<str> = try file_version("$dir/$leaf")
+            let output: Option<str> = try file_action(Action { tool: "read", basis: "test", path: "$dir/$leaf" })
+            assert version.is_none() && output.is_none()
+        }
+        let escaped = workspace_output(std.text.repeat("\u{1}", 5000))
+        assert escaped.ends_with("[truncated]") && std.json.str_encoded_len(escaped) <= 24_576
+        let search = Action { tool: "search", basis: "test", path: dir.clone(), query: "[x]" }
+        assert file_action(search)? == "$path:2:second [x]\n"
+        std.sys.Fs.write(path, std.bytes.of_str(std.text.repeat("€", 6000)))?
+        let output = file_action(Action { tool: "read", basis: "test", path })?
+        assert output.len() <= 16_384 && output.ends_with("€\n[truncated]")
+    }
+}

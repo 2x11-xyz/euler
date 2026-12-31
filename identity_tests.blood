@@ -1,0 +1,34 @@
+namespace euler
+
+// Offline RS256 fixtures from a disposable 2048-bit key. Only the public JWK is retained.
+priv const IDENTITY_KEYS: str = "{\"keys\":[{\"kty\":\"RSA\",\"n\":\"yUBfsbXUgJPgkQJZs6CthZlXfpmm6-HLVJ2LfiNAYQySw-uaZDjuJ-4E3OOYeO8z3U0DaDwaasSsJuNoMG625krRECvF57oAsUEoW4KN2MFT3wnpbPae8rNBo_0PVsc60FVasC_W6vDM2nsthDmqCrCBnoN0yI_t6mCYY_n24cNDKJuZ7zwePDxl86-aY91DFrnDhYMEaQyE5LH20deM8OtKtBZqtUfbWr8k8_ufK6CQ1dtW3B57Ne-D_h3YnYTypnhr_aMztX8zaRsRUOBLDY_fFQjXoKTrk8-lgR36Qf1AFQwk0_JsCRQ3R0p72UUsau5o8vmwbj_Bpi9LDubvmw\",\"e\":\"AQAB\",\"kid\":\"fixture\",\"alg\":\"RS256\",\"use\":\"sig\"}]}"
+priv const IDENTITY_TOKEN: str = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImZpeHR1cmUifQ.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6ImFjY291bnQiLCJhdWQiOiJjbGllbnQiLCJub25jZSI6Im9uY2UiLCJleHAiOjIwMDAsImlhdCI6MTAwMH0.ukajAp5ZKhbFwxziyPtAqkkgXCZt7K-0Vb1QgeQcqJ47q-JTsef2IPtlNte5LT5ltAs0_Muy7RSutRYZw_dlJtYg5r9JSmYNpsyXgcIoCBjyeM0sZFNnExPa21elxz4RB2VSRuCiYTOuB0_AvbvucHlZrcnmovvqqUMCbLIm75vO3LcQdWfXIMi188jPabm58AFjBemzxKIgOCyhP31Cp7blBEQszT1rdk_rBgO4th51DVX8RvIRQWtDfzGaFNU_D7FVCI_3J9h1vxSTzRO35-UEo1PGct-PXkXPv3hkT7rmZ08rX_zajYxRhcZ85sCeTSrwmtohzy-8LfUwMPlYMw"
+
+test "ChatGPT ID token binds the signature, registration, nonce and validity interval" {
+    assert verify_identity(IDENTITY_TOKEN, IDENTITY_KEYS, "client", "once", 1000)? == "account"
+    assert (try verify_identity(IDENTITY_TOKEN, IDENTITY_KEYS, "other", "once", 1500)).is_err()
+    assert (try verify_identity(IDENTITY_TOKEN, IDENTITY_KEYS, "client", "other", 1500)).is_err()
+    assert (try verify_identity(IDENTITY_TOKEN, IDENTITY_KEYS, "client", "once", 2000)).is_err()
+    assert verify_identity(IDENTITY_TOKEN, IDENTITY_KEYS, "client", "once", 940)? == "account"
+    assert (try verify_identity(IDENTITY_TOKEN, IDENTITY_KEYS, "client", "once", 939)).is_err()
+    assert (try verify_identity(IDENTITY_TOKEN, "{\"keys\":[]}", "client", "once", 1500)).is_err()
+    let refresh = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImZpeHR1cmUifQ.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6ImFjY291bnQiLCJhdWQiOlsiY2xpZW50Il0sImV4cCI6MjAwMCwiaWF0IjoxMDAwfQ.uGIDeC4Mgh_qx0J8CapxLyJNvWJbIalFVIqxTte53ySZaQnhvpMVzbHpVfPJGa3augl6yjpJLDFWbwSbhA1r0WBdNdHuTYDU1hoMhMuptswUolGm1Mu5KAeIYJK6t9mogg5MpuQK-0bR53lAg7eOkLD7O1lsOPF2v6lqQZXXqvzdC-6ckUEpNqHWyknY0aPvb4pTE2l4gwHEodgIVwKI3rGZH9_Y9bc5lf9YcgnIfKLo6boZn5IqO6k41xFbvHBBIkY2Qc6fQOFTvkdgf2QjgClvAmgcaVScJZ5vdaGSdgOW5Hi3CMeNIN09fm4cgNXEZcK1_uOV7G-aZ03o4e1DFw"
+    assert verify_identity(refresh, IDENTITY_KEYS, "client", "", 1500)? == "account"
+    assert (try verify_identity(refresh, IDENTITY_KEYS, "client", "once", 1500)).is_err()
+    let signed = std.text.rsplit_once(IDENTITY_TOKEN, ".")?
+    let other = std.text.rsplit_once(refresh, ".")?
+    assert (try verify_identity("${signed.before}.${other.after}", IDENTITY_KEYS, "client", "once", 1500)).is_err()
+}
+
+test "a valid RSA signature cannot override issuer, subject, azp, audience, nbf or algorithm checks" {
+    for token in [
+        "eyJhbGciOiJSUzI1NiIsImtpZCI6ImZpeHR1cmUifQ.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbS8iLCJzdWIiOiJhY2NvdW50IiwiYXVkIjoiY2xpZW50Iiwibm9uY2UiOiJvbmNlIiwiZXhwIjoyMDAwLCJpYXQiOjEwMDB9.WaaJx-lJJNURj3Tj7_WGRJ3qt2NqpldNIyqXye8YnDyAwMxyfeDKo98uwJXc0X74Q5nE14BRCnuR68xaEAMY-VP6fBX5dfVNYZq91tCXmuHR8jR9WsfifNYPebTb_kbdL4u5Q7KGVLPGqIupZF48u-0uxjFxR_B3RPpbmQvVio-IGq7P6HowHHBglexl5F8bHNv_kLxAkym2-OIu_y3bSyGsXw4sCiKW0Av6pwZk3ngLLZ39QelqhFuZSJ9B8p28V-TQrG3zJxKGkAiPcWa9zslTJIIkqZlpT_-cGwE840h9nhaOLi_JY2to9fj1IUw6_smF5gM3niMfW8rd06NoPA",
+        "eyJhbGciOiJSUzI1NiIsImtpZCI6ImZpeHR1cmUifQ.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6IiIsImF1ZCI6ImNsaWVudCIsIm5vbmNlIjoib25jZSIsImV4cCI6MjAwMCwiaWF0IjoxMDAwfQ.cwxggef0ksYiN4YwqafooK1gMMvGaqarAMJ5BxJZtH359XWLLotew7zMxeaSWoQYTqSac5-18kFwJDO6-UaI82bfLvCbOwk22Tly5OW4qe737ugJvZpS8eeQUYHaL0A78qYQ3yVYfFuZYiwcFLykCH1101PrRwSxBAuweIBSGlPJzipIc2TCsX-ixGt6EGYy5hnm9L_SWoP36WoMpSeWJN67qa9JXP-8zyJgbTw1AbVkQriSPRRu2NTMeoozLCvHk2guQblN9RR74Hxpp7nheca7Jk8Bb3A2EzDQE_5a8gD9bsaHfriC_Nonp4nsObTpHSOjehDk0KaGIHN_eNpSDA",
+        "eyJhbGciOiJSUzI1NiIsImtpZCI6ImZpeHR1cmUifQ.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6ImFjY291bnQiLCJhdWQiOiJjbGllbnQiLCJub25jZSI6Im9uY2UiLCJleHAiOjIwMDAsImlhdCI6MTAwMCwiYXpwIjoib3RoZXIifQ.uMhOqKIRoKms516_MZhM9HDQ1Ho8zoNP-AXBFVuipGQft5U2Qyf42taorAQUjGmSqEiV6zrSLItotSq0Kt9-cio1nN8tdjegDuzbRXcI_tuH7gEue3NLFMO04_PmH4hzGBxrkA0TFJditVPtz4HI3kuP53cqC4nR00ZrKGvW-QMOA9f6f_ssCIKm5IwcbsP-nUisZEti6a_AibwrfDdUuiu0mQ91yUnkEn970ulrkZDdCg7pBXMBanEBdVHbzdYBh8SA_KsCcfgV2xSg5R-6jlGZyeWn6Da0k2LO0MNyyCHrzzJUzjSDQBovFxGkY50O_-njm3XGJnxr22hMJthtyg",
+        "eyJhbGciOiJSUzI1NiIsImtpZCI6ImZpeHR1cmUifQ.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6ImFjY291bnQiLCJhdWQiOlsiY2xpZW50Iiwib3RoZXIiXSwibm9uY2UiOiJvbmNlIiwiZXhwIjoyMDAwLCJpYXQiOjEwMDB9.LdtZg0XXGeSOT1o0Orim1SwWt2tYzPVWOZy3CiQLsb89sXDGWLH-9POInl98KJbQ7akcVZeHNTJLhCs61osXy4NAOZaQBXr-_lG97kP6RtyXVpLs4g99WNGAtgJNy8ZQWyn79DBBSQddMgRTGL8Cxr5qaRvhozpTYhIjnViiXysibYO6DKtzfE3TbQx2TrsX7QOPX5AM3gTdRd3wjf_8UJi2C2nq23juiGQteZ3dJ8eqtsE3rAgMVmWHp5JFeJWgutZqbAzB5vmuk7Wc5VvLlDuYeTv_MPN9ee3UIXtVASs1k7jvcAf4Q7_EP4Qzm5GCAfLhm8GTGql4T9F7NooLiA",
+        "eyJhbGciOiJSUzI1NiIsImtpZCI6ImZpeHR1cmUifQ.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6ImFjY291bnQiLCJhdWQiOiJjbGllbnQiLCJub25jZSI6Im9uY2UiLCJleHAiOjIwMDAsImlhdCI6MTAwMCwibmJmIjoxODAwfQ.aJY4sa1lensNGLZxGj05CQjzA2FDHmytqoUuOiK9qTyERqN1WDeHdEE9-5YhGRHmPSW-AMOd3D7mL0Gi2vsyJMJ9UQOdqIMNR7mQ9iZV9ihW5ae6hsQAQfdQhDxC0zjkmREOfmJENcEw5D8X1rlU4gBRyzcHHcWk8qkdBOEdUdXvQNuRDBaHL0oEoKGm28eHjs-uIq22W_7ayqaAkdi21MZxyA5R6awL9TnxkPd80RpNlOmrOsmmzAOEkvGrj2wb6wzu1-4Wq4C6vQb02h5iZ_4VAvEbBjvfgZ7MMpPyD-q4OTLXMcGwSrd8wRVk0x7dDUR_YqkXx37HkWSR5Jl_PA",
+        "eyJhbGciOiJIUzI1NiIsImtpZCI6ImZpeHR1cmUifQ.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsInN1YiI6ImFjY291bnQiLCJhdWQiOiJjbGllbnQiLCJub25jZSI6Im9uY2UiLCJleHAiOjIwMDAsImlhdCI6MTAwMH0.UkxJgMnssFB7uKRkPa-KaaNi9nxwsLe94sColB7plBFmymiNAFsvUhplECE-TuKXjArXTFfFnsthAjp3ei-iXMzIk1Bu3POg44vMOoSyl8DEkKbD7TcFyCeDDO1ukBGq9gJf3VEJhSPpWgrQpBXmGO18jzXtE2ETDA3fBoUUxvHA6OAt_LFQEb-EuVtSBIFgoRbIDx9rK4CSqwJGYX2mvi1VVE_6JSOTEAflh-vv4R8O0T_4w365dXSPameHBhYMetdj_lZAVN17BinGBTX93NTThNhmthBhmMOdTvXUPPtiJLDvgOkK3MvAn9nzcHltEYwiPBpPDQe2HyR9CIjZjA",
+    ] {
+        assert (try verify_identity(token, IDENTITY_KEYS, "client", "once", 1500)).is_err()
+    }
+}

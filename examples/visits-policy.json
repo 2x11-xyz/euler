@@ -1,0 +1,6 @@
+{
+  "target": "Ship A instead of B to improve conversion",
+  "refs": [10, 12],
+  "identified": false,
+  "rationale": "Equal time weights favor A, but assignment is observational and residual confounding is unresolved."
+}

@@ -1,0 +1,9 @@
+{
+  "model": "openai/gpt-6-luna",
+  "state": {"claim": "Unique buyers increased", "measurement": "Total visits rose 8%; buyer IDs were not collected."},
+  "questions": [
+    {"name": "supported", "type": "bool", "instructions": "Does the measurement establish the claim?"},
+    {"name": "route", "type": "choice", "instructions": "Which next action fits the evidence?", "options": ["accept", "investigate", "discard"]},
+    {"name": "risk", "type": "score", "instructions": "How risky is it to act on this claim?", "options": ["low", "medium", "high"]}
+  ]
+}

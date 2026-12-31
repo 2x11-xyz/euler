@@ -1,0 +1,130 @@
+namespace euler
+
+priv fn started() -> Ledger fails { jsonrpc.RpcError } {
+    let log = Ledger {}
+    let _ = append(mut log, .Submit(Plan { key: "run", goal: "compare", tasks: ["one", "two"], concurrency: 1 }))?
+    let _ = append(mut log, .Observe(Observation { agent: 1, text: "visible" }))?
+    let _ = append(mut log, .Observe(Observation { agent: 1, text: "omitted" }))?
+    let _ = append(mut log, .Observe(Observation { agent: 2, text: "private" }))?
+    log
+}
+
+priv fn decide(call: u64, move refs: Vec<u64>) -> Event {
+    .Decide(Decision { call_id: call, kind: "rejection", claim: "no duplicates", basis: "unique IDs", refs, terminal: true })
+}
+
+test "the largest valid fan-out can still be synthesized in one call" {
+    let log = Ledger {}
+    let p = Plan { key: "wide", goal: "combine", tasks: Vec.filled(MAX_WORKERS, "inspect"), concurrency: 1 }
+    let too_wide = p.clone()
+    too_wide.tasks.push("one too many")
+    assert (try append(mut log, .Submit(move too_wide))).is_err()
+    let _ = append(mut log, .Submit(move p))?
+    let findings = Vec.new<u64>()
+    for agent in 1..=MAX_WORKERS {
+        let id = append(mut log, .Observe(Observation { agent, text: "count" }))?
+        let call = append(mut log, .Snapshot(Snapshot { agent, visible: [id] }))?
+        findings.push(append(mut log, decide(call, [id]))?)
+    }
+    let parent = append(mut log, .Snapshot(Snapshot { agent: 0, visible: findings.clone() }))?
+    let result = append(mut log, decide(parent, move findings))?
+    assert log.slots[0].finished == result
+}
+
+test "only pinned inputs are citable; invalid decisions do not consume a call" {
+    let log = started()?
+    assert (try append(mut log, .Snapshot(Snapshot { agent: 1, visible: [4] }))).is_err()
+    let call = append(mut log, .Snapshot(Snapshot { agent: 1, visible: [2] }))?
+    assert input(log, call)?.evidence.len() == 1
+    for bad in [3u64, 4u64, 9u64] {
+        assert (try append(mut log, decide(call, [bad]))).is_err()
+    }
+    assert (try append(mut log, decide(call, [2, 2]))).is_err()
+    assert (try append(mut log, .Snapshot(Snapshot { agent: 2, visible: [4] }))).is_err()
+    assert append(mut log, decide(call, [2]))? == 6
+    assert (try append(mut log, decide(call, [2]))).is_err()
+    assert (try append(mut log, .Snapshot(Snapshot { agent: 2, visible: [6] }))).is_err()
+    assert append(mut log, .Snapshot(Snapshot { agent: 2, visible: [4] }))? == 7
+}
+
+test "replay reconstructs open calls and rejects a real but omitted citation" {
+    let log = started()?
+    let call = append(mut log, .Snapshot(Snapshot { agent: 1, visible: [2] }))?
+    let restored = Ledger {}
+    for e in log.entries { replay(mut restored, std.json.encode(e))? }
+    let tampered = Entry { id: 6, event: decide(call, [3]) }
+    assert (try replay(mut restored, std.json.encode(tampered))).is_err()
+    assert input(restored, call)?.task == "one"
+    assert append(mut restored, decide(call, [2]))? == 6
+}
+
+test "a second document on the same journal line cannot hide behind a valid entry" {
+    let log = started()?
+    let restored = Ledger {}
+    let line = std.json.encode(log.entries[0])
+    line.push(" {}")
+    assert (try replay(mut restored, line)).is_err()
+    assert restored.entries.is_empty()
+}
+
+test "revision cites a superseded decision without replacing its inputs" {
+    let log = started()?
+    let first = append(mut log, .Snapshot(Snapshot { agent: 1, visible: [2] }))?
+    let prior = append(mut log, .Decide(Decision {
+        call_id: first, kind: "conclusion", claim: "A wins", basis: "early data", refs: [2], terminal: false,
+    }))?
+    let second = append(mut log, .Snapshot(Snapshot { agent: 1, visible: [prior, 3] }))?
+    let revision = Decision {
+        call_id: second, kind: "revision", claim: "B wins", basis: "updated data", refs: [3], terminal: true,
+    }
+    assert (try append(mut log, .Decide(revision.clone()))).is_err()
+    revision.refs.push(prior)
+    let _ = append(mut log, .Decide(move revision))?
+    assert input(log, first)?.evidence[0].id == 2
+    assert input(log, second)?.evidence[0].id == prior
+}
+
+test "the parent sees terminal decisions, not private observations, and must cite every worker" {
+    let log = started()?
+    let first = append(mut log, .Snapshot(Snapshot { agent: 1, visible: [2] }))?
+    let a = append(mut log, decide(first, [2]))?
+    assert (try append(mut log, .Snapshot(Snapshot { agent: 0, visible: [a] }))).is_err()
+    let second = append(mut log, .Snapshot(Snapshot { agent: 2, visible: [4] }))?
+    let b = append(mut log, decide(second, [4]))?
+    assert (try append(mut log, .Snapshot(Snapshot { agent: 0, visible: [2] }))).is_err()
+    let parent = append(mut log, .Snapshot(Snapshot { agent: 0, visible: [a, b] }))?
+    assert (try append(mut log, decide(parent, [a]))).is_err()
+    let _ = append(mut log, decide(parent, [a, b]))?
+    assert log.slots[0].finished == 10
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        let journal = ""
+        for record in log.entries {
+            journal.push(std.json.encode(record))
+            journal.push("\n")
+        }
+        std.sys.write_text("run", "$journal{}\n")?
+        let status = verify("run") catch {
+            jsonrpc.RpcError { .. } => 1u8,
+            _ => ?,
+        }
+        assert status == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+
+        std.sys.write_text("run", journal)?
+        assert verify("run")? == 0
+        let summary = std.sys.Stdio.Capture.stdout_text()?
+        assert summary.contains("Worker 1") && summary.contains("Parent")
+        assert summary.contains("unique IDs") && summary.contains("Evidence: [6,8]")
+    }
+}
+
+test "help is pipeable and terminal controls in evidence are escaped" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs } {
+        std.sys.Env.Test.push_arg("--help")
+        assert main()? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("verify examples/visits.jsonl")
+    }
+    let csi = std.text.from_scalar(155)
+    assert quoted("${csi}2J").contains("\\u009b")
+    assert quoted("résumé").contains("résumé")
+}

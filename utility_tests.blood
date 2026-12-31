@@ -1,0 +1,85 @@
+namespace euler
+
+priv fn trial() -> Ledger fails { jsonrpc.RpcError } {
+    let log = Ledger {}
+    let _ = append(mut log, .Submit(Plan { key: "trial", goal: "Assess A", tasks: ["Compare arms"], concurrency: 1 }))?
+    let _ = dispatch(mut log, .Some(Shared { evidence: "Randomized A 55/100, B 45/100" }))?
+    for call in [3u64, 5u64] {
+        let _ = append(mut log, .Decide(Decision { call_id: call, kind: "conclusion", claim: "A leads",
+            basis: "10 point difference", refs: [call - 1], terminal: true }))?
+        let _ = dispatch(mut log, .None)?
+    }
+    log
+}
+
+priv fn policy(cost: i64, study: i64) -> Assumptions {
+    Assumptions { target: "Roll out A for one quarter", rationale: "Randomized assignment and complete follow-up",
+        refs: [4, 6], identified: true, ship_cost: .Some(cost), experiment_cost: .Some(study), states: [
+            Scenario { probability_bp: 6000, payoff: 100, positive_bp: .Some(8000) },
+            Scenario { probability_bp: 4000, payoff: -50, positive_bp: .Some(2000) },
+        ] }
+}
+
+test "one frozen trial supports ship, hold and experiment without rerunning research" {
+    let log = trial()?
+    let ship = evaluate(log, policy(10, 20))?
+    let hold = evaluate(log, policy(110, 20))?
+    let study = evaluate(log, policy(10, 5))?
+    assert ship.action == "ship" && hold.action == "hold" && study.action == "experiment"
+    assert ship.journal_sha256 == hold.journal_sha256 && hold.journal_sha256 == study.journal_sha256
+    // E[ship]=30. Positive signal contributes 38.4; negative contributes -8.4.
+    let .Some(u) = study.utility else { assert false; return }
+    assert u.ship == 30.0 && u.evsi == .Some(8.4) && u.experiment == .Some(33.4)
+    assert std.json.encode(study) == std.json.encode(evaluate(log, study.assumptions.clone())?)
+    let changed = trial()?
+    changed.entries[1].event = .Share(Shared { evidence: "Different trial" })
+    assert evaluate(changed, policy(10, 5))?.journal_sha256 != study.journal_sha256
+}
+
+test "no identified effect means abstain, not zero benefit; cite terminal findings only" {
+    let log = trial()?
+    let a = Assumptions { target: "Launch A", refs: [6], identified: false, rationale: "Assignment mechanism unknown" }
+    let result = evaluate(log, a.clone())?
+    assert result.action == "abstain" && result.utility.is_none()
+    assert (try evaluate(started()?, a.clone())).is_err()
+    for id in [4u64, 1u64, 2u64, 5u64, 7u64] {
+        a.refs = [4, id]
+        assert (try evaluate(log, a.clone())).is_err()
+    }
+}
+
+test "no information, impossible signals and exact ties do not favor spending" {
+    let log = trial()?
+    let a = policy(40, 0)
+    for q in [0i64, 5000i64, 10000i64] {
+        a.states[0].positive_bp = .Some(q)
+        a.states[1].positive_bp = .Some(q)
+        let result = evaluate(log, a.clone())?
+        assert result.action == "hold"
+        let .Some(u) = result.utility else { assert false; return }
+        assert u.evsi == .Some(0.0)
+    }
+    a.experiment_cost = .None
+    assert (try evaluate(log, a.clone())).is_err()
+    a.states[0].positive_bp = .None
+    a.states[1].positive_bp = .None
+    assert evaluate(log, move a)?.action == "hold"
+    assert evaluate(log, policy(0, 4))?.action == "ship"
+}
+
+test "invalid posteriors, signals and costs are rejected before arithmetic" {
+    let log = trial()?
+    assert (try evaluate(log, policy(-1, 0))).is_err()
+    assert (try evaluate(log, policy(0, 10_000_001))).is_err()
+    let a = policy(1, 1)
+    a.states[0].probability_bp = 5999
+    assert (try evaluate(log, a.clone())).is_err()
+    a.states[0].probability_bp = 6000
+    a.states[0].positive_bp = .Some(10001)
+    assert (try evaluate(log, a.clone())).is_err()
+    a.states[0].positive_bp = .None
+    assert (try evaluate(log, a.clone())).is_err()
+    a.states[0].positive_bp = .Some(0)
+    a.states[0].payoff = -10_000_001
+    assert (try evaluate(log, move a)).is_err()
+}

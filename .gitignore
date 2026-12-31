@@ -1,9 +1,6 @@
-/target
-
-# Local agent/session state — never repo content
-.claude/
-CLAUDE.md
-.euler/*
-!.euler/skills/
-!.euler/skills/**
-docs/scratch/
+/.blood/
+/euler
+/*.local.md
+/target/
+/*.jsonl
+__pycache__/

@@ -1,0 +1,101 @@
+namespace euler
+
+priv fn submitted(limit: u64) -> Ledger fails { jsonrpc.RpcError } {
+    let log = Ledger {}
+    let _ = append(mut log, .Submit(Plan {
+        key: "visits", goal: "synthesize", tasks: ["pool", "stratify", "duplicates", "standardize"], concurrency: limit,
+    }))?
+    log
+}
+
+test "dispatch refills freed slots even when workers finish out of order" {
+    for limit in [1u64, 2u64] {
+        let log = submitted(limit)?
+        let work = dispatch(mut log, .Some(Shared { evidence: "visits" }))?
+        let results = Vec.filled(4u64, 0u64)
+        for i in 0..4 {
+            assert work.pending.len() == std.num.min(limit, 4 - i)
+            let call = work.pending[work.pending.len() - 1]
+            let ctx = input(log, call)?
+            assert ctx.agent != 0 && results[ctx.agent - 1] == 0
+            assert ctx.task == plan(log)?.tasks[ctx.agent - 1]
+            assert ctx.evidence.len() == 1 && ctx.evidence[0].id == 2
+            assert ctx.evidence[0].event is .Share(data) && data.evidence == "visits"
+            assert (try append(mut log, decide(call, [1]))).is_err()
+            results[ctx.agent - 1] = append(mut log, decide(call, [2]))?
+            work = dispatch(mut log, .None)?
+        }
+        assert work.pending.len() == 1
+        let parent = work.pending[0]
+        assert input(log, parent)?.task == "synthesize"
+        assert snapshot(log, parent)?.visible == results
+        assert (try append(mut log, decide(parent, [2]))).is_err()
+        let id = append(mut log, decide(parent, move results))?
+        let done = dispatch(mut log, .None)?
+        assert done.pending.is_empty() && done.outcome == .Some(id)
+        assert dispatch(mut log, .None)? == done
+
+        // Lose the reply at every complete line, including refills and synthesis.
+        let expected = std.json.encode(log.entries)
+        for count in 1..=log.entries.len() {
+            let restored = Ledger {}
+            for i in 0..count { replay(mut restored, std.json.encode(log.entries[i]))? }
+            if count == 1 { assert (try dispatch(mut restored, .None)).is_err() }
+            let resumed = dispatch(mut restored, .Some(Shared { evidence: "visits" }))?
+            assert dispatch(mut restored, .None)? == resumed
+            // Any calls recreated by dispatch must match the uninterrupted run.
+            for i in restored.entries.len()..log.entries.len() {
+                replay(mut restored, std.json.encode(log.entries[i]))?
+            }
+            assert dispatch(mut restored, .None)? == done
+            assert std.json.encode(restored.entries) == expected
+        }
+    }
+}
+
+test "a restart with one slow worker returns that call and only the new assignment" {
+    let log = submitted(2)?
+    let initial = dispatch(mut log, .Some(Shared { evidence: "visits" }))?
+    let _ = append(mut log, decide(initial.pending[1], [2]))?
+    let recovered = Ledger {}
+    for entry in log.entries { replay(mut recovered, std.json.encode(entry))? }
+    let work = dispatch(mut recovered, .None)?
+    assert work.pending == [initial.pending[0], 6u64]
+    assert input(recovered, work.pending[1])?.task == "duplicates"
+}
+
+test "RPC rejects dispatch before submit and manual snapshots after a Share-only restart" {
+    let empty = jsonrpc.Server.new<Control>(Control {})
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"dispatch\",\"params\":{\"evidence\":\"visits\"}}"
+    assert (empty.handle_str(request) ?? "").contains("submit a plan first")
+    assert empty.handler().log.entries.is_empty()
+
+    let log = submitted(2)?
+    replay(mut log, "{\"id\":2,\"event\":{\"Share\":{\"0\":{\"evidence\":\"visits\"}}}}")?
+    let server = jsonrpc.Server.new<Control>(Control { log })
+    let manual = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"snapshot\",\"params\":{\"agent\":1,\"visible\":[2]}}"
+    assert (server.handle_str(manual) ?? "").contains("use dispatch")
+    assert server.handler().log.active == 0
+    let _ = server.handle_str(request)
+    assert server.handler().log.slots[1].pending == 3 && server.handler().log.slots[2].pending == 4
+}
+
+test "mixed workflows, conflicting evidence and invalid settlements cannot strand a worker" {
+    let manual = started()?
+    let request = Shared { evidence: "visits" }
+    assert (try dispatch(mut manual, .Some(request.clone()))).is_err()
+    let log = submitted(1)?
+    assert (try dispatch(mut log, .Some(Shared { evidence: "  " }))).is_err()
+    let work = dispatch(mut log, .Some(move request))?
+    assert (try dispatch(mut log, .Some(Shared { evidence: "changed" }))).is_err()
+    assert (try append(mut log, .Observe(Observation { agent: 2, text: "extra" }))).is_err()
+    let call = work.pending[0]
+    let draft = Decision { call_id: call, kind: "conclusion", claim: "x", basis: "y", refs: [2], terminal: false }
+    assert (try append(mut log, .Decide(move draft))).is_err()
+    assert dispatch(mut log, .None)? == work
+    let _ = append(mut log, decide(call, [2]))?
+    let skipped = Entry { id: 5, event: .Snapshot(Snapshot { agent: 3, visible: [2] }) }
+    assert (try replay(mut log, std.json.encode(skipped))).is_err()
+    assert dispatch(mut log, .None)?.pending == [5u64]
+    assert input(log, 5)?.agent == 2
+}
