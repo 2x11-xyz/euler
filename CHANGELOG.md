@@ -1,8 +1,13 @@
 # Changelog
 
-All notable changes to Euler are documented here. Entries reference the
-pull requests that landed them; deeper design rationale lives in
-`docs/contracts/` and the GitHub issue ledger.
+## 0.1.0-alpha.1 — Blood rewrite
+
+- Start offline with `./euler verify examples/visits.jsonl` on Linux ARM64.
+- Research runs, coding approvals and recovery use the new journal and RPC
+  formats. This is a fresh alpha, not an upgrade to the Rust CLI. It does not
+  import Rust sessions or provide its sandbox. Use only trusted projects.
+- The [last Rust source and contracts](https://github.com/2x11-xyz/euler/tree/rust-final)
+  remain available. The entries below describe that implementation.
 
 ## 0.1.7 (2026-11-06)
 

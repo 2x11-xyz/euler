@@ -1,0 +1,158 @@
+namespace euler
+
+// One classification is one billed batch, independent of a reasoning run.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Classification { model: str, state: std.json.Value, questions: Vec<Question> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Question {
+    name: str,
+    @std.Json(rename: "type")
+    kind: str,
+    instructions: str,
+    @std.Json(omit_empty)
+    options: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Predictions {
+    model: str,
+    answers: Vec<Prediction>,
+    @std.Json(omit_empty)
+    input_tokens: Option<u64> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Prediction {
+    name: str,
+    @std.Json(rename: "type")
+    kind: str,
+    @std.Json(omit_empty)
+    probability: Option<f64> = .None,
+    @std.Json(omit_empty)
+    choice: Option<str> = .None,
+    @std.Json(omit_empty)
+    probabilities: Option<Map<str, f64>> = .None,
+    @std.Json(omit_empty)
+    score: Option<f64> = .None,
+    @std.Json(omit_empty)
+    confidence: Option<f64> = .None,
+}
+
+priv fn classifying(log: Ledger) -> bool {
+    !log.entries.is_empty() && log.entries[0].event is .Classify(_)
+}
+
+priv fn predictions(log: Ledger) -> view Predictions fails { jsonrpc.RpcError } {
+    if log.entries.len() != 2 { fail invalid("no recorded classifier result; the call may have used quota") }
+    let .Classified(result) = log.entries[1].event else { fail invalid("not a classification") }
+    result
+}
+
+priv fn check_classification(c: Classification) fails { jsonrpc.RpcError } {
+    let _ = classifier_route(c.model)?
+    if !c.state.is_object() || c.questions.is_empty() || c.questions.len() > 32 {
+        fail invalid("expected a state object and 1..32 questions")
+    }
+    let names = Set.new<str>()
+    for q in c.questions {
+        if q.name.is_empty() || q.name.len() > 64 || !names.insert(q.name.clone()) || q.instructions.trim().is_empty() {
+            fail invalid("use unique question names (1..64 bytes) and nonblank instructions")
+        }
+        let bytes: [u8] = q.name
+        for b in bytes {
+            if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { fail invalid("use letters, digits, _ or - in question names") }
+        }
+        if q.kind == "bool" {
+            if !q.options.is_empty() { fail invalid("bool takes no options") }
+        } else if q.kind == "choice" || q.kind == "score" {
+            let limit = if q.kind == "score" { 10u64 } else { 32u64 }
+            if q.options.len() < 2 || q.options.len() > limit { fail invalid("${q.kind} needs 2..$limit options") }
+            let labels = Set.new<str>()
+            for label in q.options {
+                if label.trim().is_empty() || label.len() > 128 || !labels.insert(label.clone()) {
+                    fail invalid("use distinct nonblank options up to 128 bytes")
+                }
+            }
+        } else { fail invalid("expected bool, choice or score") }
+    }
+    let encoded = std.json.encode(c)
+    if encoded.len() > MAX_FRAME / 4 { fail invalid("classification exceeds 256 KiB") }
+    check_sensitive(encoded)?
+}
+
+priv fn classifier_json(raw: [u8], depth: u64) fails { jsonrpc.RpcError } {
+    unique_json(std.json.Cursor.new(raw), depth) catch {
+        std.json.Bad { .. } => fail invalid("invalid classifier JSON"),
+        _ => ?,
+    }
+}
+
+priv fn submit_classifier(mut log: Ledger, raw: [u8], keys: Vec<str>) fails { jsonrpc.RpcError } {
+    // Validate original keys and leave three levels for Entry.event.Classify.
+    classifier_json(raw, 3)?
+    let request = std.json.decode_bytes<Classification>(raw) catch {
+        std.json.Bad { .. } => fail invalid("expected classifier model, state and questions"),
+    }
+    let (_, name) = classifier_route(request.model)?
+    if !keys.contains(name) { fail invalid("classification requires $name") }
+    let _ = append(mut log, .Classify(move request))?
+}
+
+priv fn unique_json(value: std.json.Cursor, depth: u64) fails { std.json.Bad, jsonrpc.RpcError } {
+    if depth > 32 { fail invalid("classifier data nested too deeply") }
+    let cursor = value
+    if value.kind()? == .Object {
+        let seen = Set.new<str>()
+        while cursor.next_field()? is .Some(field) {
+            if !seen.insert(field.key_str()?) { fail invalid("duplicate classifier field") }
+            unique_json(field.value, depth + 1)?
+        }
+    } else if value.kind()? == .Array {
+        while cursor.next_elem()? is .Some(item) { unique_json(item, depth + 1)? }
+    }
+}
+
+priv fn unit(x: Option<f64>) -> bool {
+    x is .Some(p) && p >= 0.0 && p <= 1.0
+}
+
+// Also run on replay. Answers are keyed by name, never matched by position.
+priv fn check_predictions(c: Classification, r: Predictions) fails { jsonrpc.RpcError } {
+    if c.model != r.model || c.questions.len() != r.answers.len() { fail invalid("classifier batch mismatch") }
+    for q in c.questions {
+        let found = false
+        for a in r.answers {
+            if a.name != q.name { continue }
+            found = true
+            if a.kind != q.kind { fail invalid("classifier question type mismatch") }
+            if q.kind == "bool" {
+                if !unit(a.probability) || a.confidence.is_some() || a.choice.is_some() || a.probabilities.is_some() || a.score.is_some() {
+                    fail invalid("invalid boolean prediction")
+                }
+            } else if !unit(a.confidence) || a.probability.is_some() { fail invalid("invalid classifier confidence") }
+            else if q.kind == "score" {
+                let .Some(s) = a.score else { fail invalid("missing score") }
+                if s < 0.0 || s > (q.options.len() - 1).to_f64() || a.choice.is_some() || a.probabilities.is_some() {
+                    fail invalid("invalid score")
+                }
+            } else {
+                let .Some(label) = a.choice else { fail invalid("missing choice") }
+                let .Some(probs) = a.probabilities else { fail invalid("missing distribution") }
+                if a.score.is_some() || !probs.contains(label) || probs.len() != q.options.len() { fail invalid("invalid choice") }
+                let total = 0.0
+                for value in q.options {
+                    let p = probs.get(value) catch { std.NotFound {} => fail invalid("missing option probability") }
+                    if !unit(.Some(p)) { fail invalid("invalid option probability") }
+                    total += p
+                }
+                if total < 0.999 || total > 1.001 { fail invalid("choice probabilities must sum to one") }
+            }
+        }
+        if !found { fail invalid("missing classifier answer") }
+    }
+}

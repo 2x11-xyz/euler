@@ -1,0 +1,224 @@
+namespace euler
+
+priv fn edit_preview(a: Action) -> str {
+    let text = "${quoted(a.path)}\n- ${quoted(a.before)}\n+ ${quoted(a.after)}"
+    for part in a.more { text.push("\n- ${quoted(part.before)}\n+ ${quoted(part.after)}") }
+    text
+}
+
+priv fn show_action(a: Action) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${a.tool}: ${quoted(a.basis)}")
+    if a.tool == "edit" {
+        std.sys.Stdio.eprintln("  ${edit_preview(a)}")
+    } else if a.tool == "run" {
+        std.sys.Stdio.eprintln("  Unrestricted command as your user (60s):")
+        for arg in a.argv { std.sys.Stdio.eprintln("  ${quoted(arg)}") }
+    }
+}
+
+pub extern service TerminalInput {
+    fn flush(fd: i32, queue: i32) -> i32 = "tcflush";
+}
+
+// Discard typeahead before showing a new question. A paste must not approve
+// a proposal, describe an unknown result or silently fund another turn.
+priv fn fresh_input() needs { TerminalInput } fails { jsonrpc.RpcError } {
+    if TerminalInput.flush(0, 0) != 0 { fail invalid("cannot clear pending terminal input") }
+}
+
+priv fn terminal_line(prompt: bool = false) -> str needs { std.sys.Stdio } fails { std.sys.IoError, jsonrpc.RpcError } {
+    let input = std.bytes.Bytes.new()
+    let n = std.sys.Stdio.read_in_max(mut input, MAX_TEXT)?
+    if n == 0 {
+        if prompt { return "" }
+        fail invalid("paused; use euler resume JOURNAL")
+    }
+    // Linux canonical input can silently truncate a line at 4096 bytes including LF.
+    if n >= 4096 { fail invalid("terminal line too long; use a shorter line or a quoted command-line prompt") }
+    let text = input.to_str() catch { std.Malformed { .. } => fail invalid("invalid terminal input") }
+    if !text.ends_with("\n") || std.bytes.count_byte(text, 10) != 1 { fail invalid("expected one complete input line") }
+    text.trim().clone()
+}
+
+priv fn ask_task(label: str) -> str needs { std.sys.Stdio, TerminalInput } fails { std.sys.IoError, jsonrpc.RpcError } {
+    fresh_input()?
+    std.sys.Stdio.write_out(label)?
+    terminal_line(true)?
+}
+
+priv fn report_code(log: Ledger) needs { std.sys.Stdio } fails { std.sys.IoError, jsonrpc.RpcError } {
+    if !code_finished(log) { fail invalid("incomplete coding run") }
+    for entry in log.entries {
+        let .Code(s) = entry.event else { fail invalid("not a coding journal") }
+        let text = match s {
+            .Begin { prompt, profile, work, .. } => {
+                let heading = "Prompt: ${quoted(prompt)}\nModel: ${quoted(profile.model)}  Thinking: ${quoted(profile.thinking)}"
+                if work is .Some(w) { heading.push("\nWork: ${std.json.encode(w)}") }
+                heading
+            },
+            .Turn { prompt } => "Follow-up: ${quoted(prompt)}",
+            .Stopped { reason } => "Stopped: $reason",
+            .Call { retry } => if retry.is_empty() { continue } else { "Retry uncertain model call" },
+            .Proposal { action, .. } => {
+                let detail = match action.tool {
+                    "search" => "Path: ${quoted(action.path)}  Query: ${quoted(action.query)}",
+                    "read" => "Path: ${quoted(action.path)}",
+                    "edit" => "Path: ${edit_preview(action)}",
+                    "run" => {
+                        let args = "Argv:"
+                        for arg in action.argv { args.push(" ${quoted(arg)}") }
+                        args
+                    },
+                    "finish" => "Answer: ${quoted(action.answer)}",
+                    _ => fail invalid("unknown coding tool"),
+                }
+                "${action.tool}: ${quoted(action.basis)}\n  $detail"
+            },
+            .Started { automatic, .. } => if automatic == .Some(true) { "Started automatically" } else { "Started" },
+            .Denied { .. } => "Denied",
+            .Result { output, answer } => {
+                let observed = "Observed: ${quoted(output)}"
+                if answer is .Some(a) { observed.push("\n  Answer: ${quoted(a)}") }
+                observed
+            },
+            .Resolved { output, .. } => "Human resolution: ${quoted(output)}",
+        }
+        std.sys.Stdio.write_out("#${entry.id} $text\n")?
+        if entry.trace is .Some(trace) { show_trace(trace)? }
+    }
+    std.sys.Stdio.write_out("Verified ${log.entries.len()} coding events.\n")?
+}
+
+priv fn run_code(mut c: Control, fd: std.os.Fd, program: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, Metadata }
+    fails { std.sys.IoError, jsonrpc.RpcError } {
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer std.sys.SignalWatcher.close(move signals)?
+    let jobs = Vec.new_linear<Job>()
+    defer stop_all(move jobs)
+    let cmd = provider_command(c.log, program)?
+    let wait: u64 = 0
+    while c.running {
+        if std.sys.Signals.try_recv(signals)?.is_some() {
+            persist_stop(mut c, fd, "interrupted")?
+            fail invalid("coding run interrupted; inspect status before resuming")
+        }
+        advance_code(mut c, fd, mut jobs, cmd, mut wait)?
+        if step(c.log)? is .Proposal { action, .. } && !needs_consent(action) && action.tool != "finish" {
+            std.sys.Stdio.eprintln("${action.tool}: ${quoted(action.basis)}")
+        }
+    }
+}
+
+priv fn code_cli(mut c: Control, fd: std.os.Fd, program: str, retry: bool)
+    -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, Metadata, TerminalInput }
+    fails { std.sys.IoError, jsonrpc.RpcError } {
+    if !c.running && !code_finished(c.log) { check_workspace(c.log, c.code_root)? }
+    let initial = c.log.entries.len()
+    loop {
+        if c.running { run_code(mut c, fd, program)? }
+        let state = code_status(c)?
+        if state.state == "checkpoint" && state.cursor != initial {
+            std.sys.Stdio.eprintln("Checkpoint reached; inspect the work before resuming")
+            return 0
+        }
+        if state.answer is .Some(answer) {
+            if std.sys.Stdio.is_tty(1) && !terminal_hazard(answer) {
+                std.sys.Stdio.write_out(answer)?
+                std.sys.Stdio.write_out("\n")?
+            } else {
+                std.sys.Stdio.write_out("${quoted(answer)}\n")?
+            }
+            return 0
+        }
+        if state.stop_reason is .Some(reason) { std.sys.Stdio.eprintln("Stopped: $reason") }
+        let before = c.log.entries.len()
+        if state.proposal is .Some(action) {
+            show_action(action)
+            let .Some(token) = state.token else { fail invalid("missing consent token") }
+            if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) {
+                fail invalid("${state.state}: use euler resume JOURNAL in a terminal or rpc JOURNAL --code")
+            }
+            fresh_input()?
+            if state.state == "unknown" {
+                std.sys.Stdio.eprintln("Outcome unknown. Inspect the workspace first. Describe the observed outcome or leave blank to stop:")
+                let output = terminal_line()?
+                if output.is_empty() { fail invalid("left unresolved") }
+                continue_code(mut c, "resolve", token.clone(), move output)?
+            } else {
+                let bytes: [u8] = token
+                let code = std.text.from_utf8_lossy(bytes[0..4])
+                std.sys.Stdio.eprintln("Type $code to approve once, or Enter to deny:")
+                let consent = terminal_line()?
+                if !consent.is_empty() && consent != code { fail invalid("not approved; paused") }
+                continue_code(mut c, if consent == code { "approve" } else { "deny" }, token.clone())?
+            }
+        } else {
+            if state.state == "unknown" && !retry { fail invalid("model call may have used quota; resume with --retry-uncertain") }
+            continue_code(mut c, "resume", state.token ?? "")?
+        }
+        persist(c.log, fd, before)?
+    }
+}
+
+priv fn coding_args(args: Vec<str>) -> Option<CodeRequest> {
+    if args.len() != 1 && args.len() != 3 && args.len() != 5 { return .None }
+    let last = args.len() - 1
+    let prompt = args[last]
+    if prompt.starts_with("-") || prompt.trim().is_empty() { return .None }
+    match prompt {
+        "rpc" | "verify" | "run" | "status" | "classify" | "resume" | "evaluate" |
+        "login" | "logout" | "models" => return .None,
+        _ => {},
+    }
+    if last == 4 && args[0] == args[2] { return .None }
+    let task = CodeRequest { prompt: prompt.clone() }
+    let i: u64 = 0
+    while i < last {
+        let value = args[i + 1]
+        if value.is_empty() || value.starts_with("-") { return .None }
+        match args[i] {
+            "--model" => { task.model = value.clone() },
+            "--thinking" => { task.thinking = value.clone() },
+            _ => return .None,
+        }
+        i += 2
+    }
+    .Some(move task)
+}
+
+priv fn coding_prompt(move task: CodeRequest, program: str, interactive: bool = false) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, Metadata, TerminalInput }
+    fails { std.sys.IoError, jsonrpc.RpcError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") { fail invalid("set HOME to an absolute directory") }
+    let key = "euler-${std.sys.Clock.wall().ns}"
+    let c = Control { live_key: .Some(key.clone()), code_root: workspace_id()?, authenticated: program != SELF || signed_in() }
+    begin_code(mut c, move task)?
+    let dir = "$home/.local/share/euler/runs"
+    std.sys.Fs.make_dir_all("$home/.local/share/euler")?
+    std.sys.Fs.create_dir_mode(dir, 448) catch {
+        std.sys.IoError { kind: .Exists, .. } => {
+            if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { fail invalid("expected a local runs directory") }
+        },
+        _ => ?,
+    }
+    let path = "$dir/$key.jsonl"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    persist(c.log, fd, 0)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    std.sys.Stdio.eprintln("Journal: ${quoted(path)}")
+    loop {
+        let result = code_cli(mut c, fd, program, false)?
+        if !interactive || !code_finished(c.log) { return result }
+        let next = ask_task("\nFollow-up (Enter to exit)\n> ")?
+        if next.is_empty() { return 0 }
+        let cursor = c.log.entries.len()
+        c.authenticated = program != SELF || signed_in()
+        c.code_root = workspace_id()?
+        prompt_code(mut c, cursor, move next)?
+        persist(c.log, fd, cursor)?
+    }
+}

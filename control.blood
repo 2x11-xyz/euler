@@ -1,0 +1,104 @@
+namespace euler
+
+// Only the supervisor owns execution state. Reopening a journal never launches work.
+priv struct Control {
+    log: Ledger = Ledger {}, live_key: Option<str> = .None,
+    classifier_keys: Vec<str> = [],
+    authenticated: bool = false, code_root: str = "",
+    running: bool = false, failure: Option<str> = .None,
+    // A coding response can settle before worker EOF or user cancellation.
+    settled_usage: Option<Usage> = .None,
+}
+
+@derive(Copy, std.Json)
+priv struct Pending { agent: u64, call_id: u64, attempt: Option<u64> }
+
+@derive(std.Json)
+priv struct Progress {
+    cursor: u64, running: bool, workers: u64 = 0, completed: u64 = 0, pending: Vec<Pending> = [],
+    attempts: u64, max_attempts: Option<u64> = .None, exhausted: bool, outcome: Option<u64> = .None,
+    retry_token: Option<str> = .None, failure: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Consent { retry_token: str }
+
+@derive(std.Json)
+priv struct Finding { id: u64, agent: u64, decision: Decision }
+
+priv fn progress(c: Control) -> Progress fails { jsonrpc.RpcError } {
+    let log = c.log
+    let s = Progress { cursor: log.entries.len(), running: c.running, attempts: log.attempts,
+        exhausted: exhausted(log), failure: c.failure.clone() }
+    if log.entries.is_empty() { return s }
+    if classifying(log) {
+        s.max_attempts = .Some(1)
+        if s.cursor == 2 { s.outcome = .Some(2) }
+        else if !c.running {
+            s.exhausted = true
+            if s.failure.is_none() { s.failure = .Some("no recorded classifier result; the call may have used quota") }
+        }
+        return s
+    }
+    let p = plan(log)?
+    s.workers = log.slots.len() - 1
+    s.completed = s.workers - log.remaining
+    if p.provider is .Some(profile) { s.max_attempts = profile.max_attempts }
+    if log.slots[0].finished != 0 { s.outcome = .Some(log.slots[0].finished) }
+    if s.max_attempts is .Some(limit) {
+        if !c.running && s.outcome.is_none() && insufficient(log, limit) { s.exhausted = true }
+    }
+    for agent in 0..log.slots.len() {
+        let slot = log.slots[agent]
+        if slot.pending == 0 { continue }
+        s.pending.push(Pending { agent, call_id: slot.pending, attempt: slot.attempt })
+        if !c.running && !s.exhausted && slot.attempt.is_some() { s.retry_token = .Some("${p.key}:${s.cursor}") }
+    }
+    s
+}
+
+priv fn results(log: Ledger) -> Vec<Finding> fails { jsonrpc.RpcError } {
+    if log.slots.is_empty() || log.slots[0].finished == 0 { fail invalid("results need a completed run") }
+    let findings = Vec.with_capacity<Finding>(log.slots.len())
+    for i in 1..=log.slots.len() {
+        let agent = i % log.slots.len()
+        let id = log.slots[agent].finished
+        let .Decide(d) = log.entries[id - 1].event else { fail invalid("missing terminal decision") }
+        findings.push(Finding { id, agent, decision: d.clone() })
+    }
+    findings
+}
+
+priv fn control(mut c: Control, req: jsonrpc.RequestView) fails { jsonrpc.RpcError } {
+    let .Some(key) = c.live_key else { fail invalid("launch and control require rpc JOURNAL.jsonl --live") }
+    if req.method_eq("cancel") {
+        c.running = false
+        return
+    }
+    if req.method_eq("start") || req.method_eq("classify") {
+        if !c.log.entries.is_empty() { fail invalid("journal already started; inspect status") }
+        if req.method_eq("classify") {
+            submit_classifier(mut c.log, req.params_raw, c.classifier_keys)?
+        } else {
+            if !c.authenticated { fail invalid(LOGIN_REQUIRED.clone()) }
+            c.log = new_live(key.clone(), req.decode_params<Spec>()?)?
+        }
+    } else {
+        if c.running { fail invalid("already running") }
+        if classifying(c.log) { fail invalid("classification cannot resume; inspect status") }
+        let consent = req.decode_opt_params<Consent>()?
+        let s = progress(c)?
+        if s.outcome.is_some() { return }
+        if consent is .Some(grant) {
+            if s.retry_token != .Some(grant.retry_token.clone()) { fail invalid("stale retry_token; check status") }
+        }
+        if !recovery_ready(c.log, consent.is_some(), "retry_token")? {
+            let _ = append(mut c.log, .BudgetExhausted)?
+            fail invalid("not enough attempts to finish the remaining calls and synthesis; no new work started")
+        }
+        if !c.authenticated { fail invalid(LOGIN_REQUIRED.clone()) }
+    }
+    c.failure = .None
+    c.running = true
+}

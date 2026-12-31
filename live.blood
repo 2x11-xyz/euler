@@ -1,0 +1,244 @@
+namespace euler
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Spec {
+    goal: str, tasks: Vec<str> = [], evidence: str, concurrency: u64 = 1,
+    delegate: Option<Delegation> = .None,
+    max_attempts: Option<u64> = .None,
+    model: str = RESPONSE_MODEL,
+    thinking: str = THINKING,
+}
+
+priv fn check_live_plan(p: Plan, profile: Profile) fails { jsonrpc.RpcError } {
+    if p.concurrency > 4 { fail invalid("live concurrency must be between 1 and 4") }
+    if profile.max_attempts is .Some(limit) {
+        // Leave space for plan, shared input, every snapshot and decision, and a stop record.
+        let calls = if p.delegate.is_some() { 3u64 } else { p.tasks.len() + 1 }
+        let receipt = if p.delegate is .Some(options) && options.policy.is_some() { 1u64 } else { 0u64 }
+        let ceiling = MAX_ENTRIES - 2 * calls - 3 - receipt
+        if limit < calls || limit > ceiling { fail invalid("max_attempts must be between $calls and $ceiling") }
+    }
+    if profile.model.trim().is_empty() || profile.thinking.trim().is_empty() || profile.system.trim().is_empty() ||
+        profile.model.len() + profile.thinking.len() + profile.system.len() > MAX_TEXT {
+        fail invalid("invalid provider profile")
+    }
+}
+
+priv struct Job {
+    id: u64,
+    child: std.sys.IoChild,
+    prompt: str,
+    sent: u64 = 0,
+    started: u64,
+    pending: std.bytes.Bytes,
+    stream: Stream,
+}
+
+priv fn stop_all(move jobs: Vec<Job>) needs { std.sys.Process } {
+    for job in move jobs { std.sys.IoChild.abort(move job.child) }
+}
+
+priv fn provider_command(log: Ledger, program: str) -> std.sys.Command needs { std.sys.Env } fails { jsonrpc.RpcError } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = "/"
+    let env = Vec.new<str>()
+    if program != SELF && std.sys.Env.var("PATH") is .Some(path) { env.push("PATH=$path") }
+    if log.entries[0].event is .Classify(c) {
+        let (url, name) = classifier_route(c.model)?
+        let .Some(token) = api_token(name) else { fail invalid("classification requires $name") }
+        env.push("EULER_TOKEN=$token")
+        cmd.args = ["--live-classifier", c.model.clone(), move url]
+        cmd.timeout_ns = 20_000_000_000
+    } else {
+        if std.sys.Env.var("HOME") is .Some(home) { env.push("HOME=$home") }
+        if log.entries[0].event is .Code(.Begin { key, profile, .. }) {
+            let session = std.enc.hex_32(std.crypto.sha256("euler:openai:code:session:v1\n$key"))
+            env.push("EULER_CODE_SESSION=$session")
+            // Forward the exact validated contract, including on resume of an older journal.
+            env.push("EULER_CODE_SYSTEM=${profile.system}")
+            cmd.args = worker_args("--live-code", profile)?
+        } else {
+            let p = plan(log)?
+            let .Some(profile) = p.provider else { fail invalid("missing provider profile") }
+            cmd.args = worker_args(if p.delegate.is_some() { "--live-delegate" } else { "--live-responses" }, profile)?
+        }
+        cmd.timeout_ns = 180_000_000_000
+    }
+    cmd.env = .Some(move env)
+    cmd
+}
+
+priv fn worker_args(mode: str, profile: Profile) -> Vec<str> fails { jsonrpc.RpcError } {
+    if selected_model(profile.model, profile.thinking)? != profile.model { fail invalid("invalid provider model") }
+    [mode.clone(), profile.model[7..].clone(), profile.thinking.clone()]
+}
+
+priv fn complete(log: Ledger) -> bool {
+    if classifying(log) { return log.entries.len() == 2 }
+    log.slots[0].finished != 0
+}
+
+priv fn launch(mut jobs: Vec<Job>, cmd: std.sys.Command, id: u64, move prompt: str)
+    needs { std.sys.Process, std.sys.Clock } fails { jsonrpc.RpcError } {
+    if prompt.len() > MAX_FRAME { fail invalid("provider input too large") }
+    let stream = Stream {}
+    if cmd.args[0] != "--live-classifier" { stream.expected = cmd.args[1].clone() }
+    let pipes = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, pipes) catch {
+        std.sys.IoError { .. } => fail stop_error("worker_exit", "cannot start provider worker"),
+    }
+    jobs.push_linear(Job { id, child, prompt, started: std.sys.Clock.now(), pending: std.bytes.Bytes.new(), stream })
+}
+
+priv fn send_prompt(mut job: Job) needs { std.sys.Process } fails { jsonrpc.RpcError, std.sys.IoError } {
+    let bytes: [u8] = job.prompt
+    if job.sent == bytes.len() { return }
+    job.sent += job.child.write_some(bytes[job.sent..]) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return,
+        std.sys.IoError { kind: .BrokenPipe, .. } => fail stop_error("worker_exit", "provider closed stdin before reading request"),
+        _ => ?,
+    }
+    if job.sent == bytes.len() { job.child.close_stdin() }
+}
+
+// Return to the supervisor even when every worker is silent.
+priv fn collect(mut jobs: Vec<Job>, timeout: u64, mut wait: u64, classifier: bool)
+    -> Option<(u64, std.bytes.Bytes, Stream)> needs { std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, jsonrpc.RpcError } {
+    let chunk = std.bytes.Bytes.new()
+    let drained = false
+    for i in 0..jobs.len() {
+        let id = jobs[i].id
+        if std.sys.Clock.now() - jobs[i].started >= timeout { fail stop_error("timeout", "provider call $id timed out") }
+        send_prompt(mut jobs[i])?
+        let n = jobs[i].child.read_stdout_within(mut chunk, wait) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            _ => ?,
+        }
+        if n == 0 {
+            if jobs[i].sent != jobs[i].prompt.len() { fail stop_error("worker_exit", "provider exited before reading request") }
+            if jobs[i].child.wait_within(20_000_000)?.is_none() { continue }
+            let job = jobs.remove(i) catch { std.NotFound {} => fail invalid("missing provider job") }
+            let Job { child, pending, stream, .. } = move job
+            let status = std.sys.IoChild.close_exit(move child)?
+            if status != (.Code { code: 0 }) {
+                if classifier { fail invalid("classifier HTTPS request failed") }
+                if status is .Code { code } { fail worker_failure(id, code) }
+                fail stop_error("worker_exit", "provider worker terminated")
+            }
+            if !classifier && !pending.is_empty() { fail stop_error("framing_error", "truncated Responses stream") }
+            return .Some((id, move pending, move stream))
+        }
+        if classifier {
+            if jobs[i].pending.len() + chunk.len() > MAX_FRAME + 3 { fail invalid("oversized classifier response") }
+            jobs[i].pending.push_bytes(chunk.view_of())
+        } else {
+            let stream = std.mem.replace(mut jobs[i].stream, Stream {})
+            let received = try feed_responses(mut jobs[i].pending, mut stream, chunk.view_of())
+            jobs[i].stream = move stream
+            received?
+        }
+        chunk.clear()
+        drained = true
+    }
+    wait = if drained { 0 } else { 20_000_000 }
+    .None
+}
+
+priv fn live(path: str, classifier: bool, program: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, jsonrpc.RpcError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_FRAME)?
+    let key = "euler-${std.sys.Clock.wall().ns}"
+    let journal = "$key.jsonl"
+    let log = Ledger {}
+    if classifier {
+        submit_classifier(mut log, bytes.view_of(), classifier_keys())?
+    } else {
+        let spec = std.json.decode_bytes<Spec>(bytes.view_of()) catch {
+            std.json.Bad { .. } => fail invalid("expected goal, evidence and either tasks or delegate; optional concurrency, max_attempts, model, thinking; dollar caps are unsupported"),
+        }
+        log = new_live(move key, move spec)?
+        if program == SELF && !signed_in() { fail invalid(LOGIN_REQUIRED.clone()) }
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(journal), .ReadWriteCreateNew, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    persist(log, fd, 0)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("."))?
+    std.sys.Stdio.eprintln("Journal: $journal")
+    execute(mut log, fd, program)?
+}
+
+priv fn new_live(move key: str, move spec: Spec) -> Ledger fails { jsonrpc.RpcError } {
+    let Spec { goal, tasks, evidence, concurrency, max_attempts, delegate, model, thinking } = move spec
+    let limit = max_attempts ?? (if delegate.is_some() { 3u64 } else { tasks.len() + 1 + std.num.min(concurrency, tasks.len()) })
+    let profile = live_profile(limit, delegate.is_some())
+    profile.model = selected_model(model, thinking)?
+    profile.thinking = move thinking
+    check_inputs(goal, tasks, evidence)?
+    let log = Ledger {}
+    let _ = append(mut log, .Submit(Plan { key, goal, tasks, concurrency, delegate, provider: .Some(move profile) }))?
+    let _ = append(mut log, .Share(Shared { evidence }))?
+    log
+}
+
+// Both CLI and RPC use the same write-ahead scheduler. False means interrupted.
+priv fn advance(mut log: Ledger, fd: std.os.Fd, mut jobs: Vec<Job>, cmd: std.sys.Command,
+    signals: std.sys.SignalWatcher, mut wait: u64, announce: bool) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, jsonrpc.RpcError } {
+    if std.sys.Signals.try_recv(signals)?.is_some() { return false }
+    if log.entries[0].event is .Classify(c) {
+        if jobs.is_empty() { launch(mut jobs, cmd, 1, classifier_body(c)?)? }
+    } else if jobs.is_empty() || jobs.len() < std.num.min(log.remaining, plan(log)?.concurrency) {
+        let before = log.entries.len()
+        let work = dispatch(mut log, .None)?
+        persist(log, fd, before)?
+        for id in work.pending {
+            let running = false
+            for job in jobs { if job.id == id { running = true } }
+            if !running {
+                if std.sys.Signals.try_recv(signals)?.is_some() { return false }
+                let start = log.entries.len()
+                let _ = append(mut log, .Attempt { call_id: id })?
+                persist(log, fd, start)?
+                let ctx = input(log, id)?
+                let prompt = std.json.encode(ctx)
+                if ctx.agent == 0 { check_sensitive(prompt)? }
+                if announce { std.sys.Stdio.eprintln("Agent ${ctx.agent}: starting call $id") }
+                launch(mut jobs, cmd, id, move prompt)?
+            }
+        }
+    }
+    let .Some(result) = collect(mut jobs, cmd.timeout_ns, mut wait, classifying(log))? else { return true }
+    let (id, pending, stream) = move result
+    let settled = log.entries.len()
+    if log.entries[0].event is .Classify(c) {
+        let answers = classifier_response(c, pending.view_of())?
+        let _ = append(mut log, .Classified(move answers))?
+    } else {
+        let (decision, trace) = finish(move stream, id)?
+        trace.attempt = log.slots[snapshot(log, id)?.agent].attempt
+        let _ = record(mut log, .Decide(move decision), .Some(move trace))?
+    }
+    persist(log, fd, settled)?
+    true
+}
+
+priv fn execute(mut log: Ledger, fd: std.os.Fd, program: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, jsonrpc.RpcError } {
+    let cmd = provider_command(log, program)?
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer std.sys.SignalWatcher.close(move signals)?
+    let jobs = Vec.new_linear<Job>()
+    defer stop_all(move jobs)
+    let wait: u64 = 0
+    while !complete(log) {
+        if !advance(mut log, fd, mut jobs, cmd, signals, mut wait, true)? { fail invalid("live run cancelled") }
+    }
+    report(log)?
+    0
+}

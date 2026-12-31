@@ -1,0 +1,104 @@
+namespace euler
+
+test "login opens on a desktop but not on a remote or headless host" {
+    provide { std.sys.Env.Test, std.sys.Process.Test } {
+        assert !open_login("https://auth.openai.com/")
+        std.sys.Env.Test.set("WAYLAND_DISPLAY", "wayland-1")
+        assert open_login("https://auth.openai.com/")
+        std.sys.Env.Test.set("SSH_CONNECTION", "remote")
+        assert !open_login("https://auth.openai.com/")
+    }
+}
+
+test "OAuth browser link uses PKCE S256 and never discloses retained tokens" {
+    let account = ChatAccount { ext_agent_host_id: "urn:uuid:86247c45-970e-45fb-b0ef-7bc577717fb9" }
+    let redirect = "http://127.0.0.1:42345/auth/callback"
+    // RFC 7636 Appendix B.
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    let url = authorize_url(account, redirect, "state", "nonce", verifier)
+    assert url.contains("client_id=dynamic_agent_client&agent_name_hint=Euler")
+    assert url.contains("code_challenge_method=S256&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+    assert !url.contains(verifier)
+    assert url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A42345%2Fauth%2Fcallback")
+    account.client_id = "issued&name=x"
+    account.tokens = .Some(ChatTokens { token_type: "Bearer", expires_in: 3600, scope: "openid",
+        access_token: "secret-access", id_token: "secret-id", refresh_token: "secret-refresh" })
+    let again = authorize_url(account, redirect, "state", "nonce", verifier)
+    assert again.contains("client_id=issued%26name%3Dx&") && again.contains("&prompt=consent")
+    assert !again.contains("secret") && !again.contains("agent_name_hint")
+}
+
+test "Only the pending browser attempt may authorize the selected ChatGPT client" {
+    let initial = http.parse_query<ChatCallback>("state=s&client_id=issued&code=x%2By%2Fz%3D&scope=openid+email")?
+    let .Some((client, code)) = callback_code(move initial, "s", "")? else { assert false; return }
+    assert client == "issued" && code == "x+y/z="
+    let returning = http.parse_query<ChatCallback>("state=s&code=c")?
+    let .Some((saved, _)) = callback_code(move returning, "s", "issued")? else { assert false; return }
+    assert saved == "issued"
+    let unrelated = http.parse_query<ChatCallback>("state=other&error=access_denied")?
+    assert callback_code(move unrelated, "s", "issued")?.is_none()
+    assert (try http.parse_query<ChatCallback>("state=s&code=c&code=d")).is_err()
+    for raw in ["state=s&client_id=other&code=c", "state=s&error=access_denied&code=c", "state=s&code="] {
+        let cb = http.parse_query<ChatCallback>(raw)?
+        assert (try callback_code(move cb, "s", "issued")).is_err()
+    }
+    for raw in ["state=s&code=c", "state=s&code=c&client_id=dynamic_agent_client"] {
+        let cb = http.parse_query<ChatCallback>(raw)?
+        assert (try callback_code(move cb, "s", "")).is_err()
+    }
+}
+
+test "Plan permission is an exact grant, not a substring or a callback hint" {
+    assert plan_allowed("openid resource.invoke chatgpt.tokens.use.direct offline_access")
+    assert !plan_allowed("openid resource.invoke chatgpt.tokens.use.direct.extra")
+    assert !plan_allowed("openid chatgpt.tokens.use.direct")
+    assert !valid_bearer("opaque\r\nX-Injection: value")
+    assert fresh_chat_token(100, 3600, 3639)
+    assert !fresh_chat_token(100, 3600, 3640)
+    assert !fresh_chat_token(100, 3600, 99)
+    assert !fresh_chat_token(100, 0, 100)
+}
+
+test "Rotated session replaces both tokens; sign-out retains only the account registration" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/user")
+        let dir = chat_dir()?
+        std.sys.Fs.make_dir_all(dir)?
+        let lock = chat_lock(dir)?
+        defer std.sys.Fs.Lock.release(move lock)
+        let account = ChatAccount { ext_agent_host_id: "host", client_id: "issued", subject: "original", saved_at: 123,
+            tokens: .Some(ChatTokens { token_type: "Bearer", access_token: "old-access", expires_in: 3600, refresh_token: "old-refresh",
+                scope: "resource.invoke chatgpt.tokens.use.direct", id_token: "old-id" }) }
+        save_account(dir, "session.json", account)?
+        account.tokens = .Some(ChatTokens { token_type: "Bearer", access_token: "new-access", expires_in: 3600, refresh_token: "new-refresh",
+            scope: "resource.invoke chatgpt.tokens.use.direct", id_token: "new-id" })
+        save_account(dir, "session.json", account)?
+        assert signed_in()
+        let .Some(saved) = read_account("$dir/session.json")? else { assert false; return }
+        let .Some(tokens) = saved.tokens else { assert false; return }
+        assert tokens.access_token == "new-access" && tokens.refresh_token == "new-refresh"
+        let invalid_size = ChatAccount { ext_agent_host_id: std.text.repeat("a", ACCOUNT_LIMIT) }
+        assert (try save_account(dir, "session.json", invalid_size)).is_err()
+        let .Some(intact) = read_account("$dir/session.json")? else { assert false; return }
+        assert take_bearer(move intact)? == "new-access"
+        assert (try deactivate(dir, invalid_size)).is_err()
+        assert !signed_in()
+        store_grant(dir, saved)?
+        saved.tokens = .Some(ChatTokens { token_type: "Bearer", access_token: "identity-only", expires_in: 3600,
+            scope: "openid", id_token: "new-id" })
+        let denied = try { store_grant(dir, saved)?; false } catch {
+            jsonrpc.RpcError { message, .. } => message == OAUTH_CONSENT,
+            _ => ?,
+        }
+        assert denied
+        assert !signed_in() && std.sys.Fs.exists("$dir/registration.json")?
+        forget_tokens(dir, mut saved)?
+        assert !signed_in()
+        let .Some(reg) = read_account("$dir/registration.json")? else { assert false; return }
+        assert reg.tokens.is_none() && reg.client_id == "issued" && reg.subject == "original" && reg.ext_agent_host_id == "host"
+        reset_registration(dir, reg)?
+        let .Some(reset) = read_account("$dir/registration.json")? else { assert false; return }
+        assert reset.client_id.is_empty() && reset.subject.is_empty() && reset.ext_agent_host_id == "host"
+        assert authorize_url(reset, "http://127.0.0.1:123/auth/callback", "s", "n", "v").contains("client_id=dynamic_agent_client")
+    }
+}

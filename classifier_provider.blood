@@ -1,0 +1,128 @@
+namespace euler
+
+priv const LUNA: str = "openai/gpt-6-luna"
+
+// Only this table chooses a destination and credential. Neither is supplied by
+// the request, and a classifier failure must never fall back to a chat model.
+priv fn classifier_route(model: str) -> (str, str) fails { jsonrpc.RpcError } {
+    if model == LUNA { return ("https://api.openai.com/v1/decisions", "OPENAI_API_KEY") }
+    if model == "typesafe/jev-1.16.0" { return ("https://api.typesafe.ai/v1/systemone", "TYPESAFE_API_KEY") }
+    if model == "opencode/gemini-decision-1" || model == "opencode/gpt-6-luna-decision" || model == "opencode/jev-1.14" {
+        return ("https://opencode.ai/inference/systemone/v1/systemone", "OPENCODE_API_KEY")
+    }
+    fail invalid("unsupported classifier; use typesafe/jev-1.16.0, openai/gpt-6-luna or opencode/{gemini-decision-1,gpt-6-luna-decision,jev-1.14}")
+}
+
+// The pure RPC handler needs availability, not credentials, before reserving a call.
+priv fn classifier_keys() -> Vec<str> needs { std.sys.Env } {
+    let keys = Vec.new<str>()
+    for name in ["OPENAI_API_KEY", "OPENCODE_API_KEY", "TYPESAFE_API_KEY"] {
+        if api_token(name).is_some() { keys.push(name.clone()) }
+    }
+    keys
+}
+
+// System One keys questions by name; Decisions takes a named array. All
+// variable text passes through the JSON encoder, including the shared state.
+priv fn classifier_body(c: Classification) -> str fails { jsonrpc.RpcError } {
+    let name = std.text.split_once(c.model, "/") catch { std.NotFound {} => fail invalid("missing provider") }
+    let openai = c.model == LUNA
+    let body = "{\"model\":${std.json.encode(name.after)},"
+    if openai {
+        body.push("\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_json\",\"data\":${std.json.encode(c.state)}}]}],\"questions\":[")
+    } else { body.push("\"state\":${std.json.encode(c.state)},\"questions\":{") }
+    for i in 0..c.questions.len() {
+        if i != 0 { body.push(",") }
+        let q = c.questions[i]
+        let id = std.json.encode(q.name)
+        if openai { body.push("{\"name\":$id,") } else { body.push("$id:{") }
+        let kind = if q.kind != "bool" { q.kind.clone() } else if openai { "predicate" } else { "noul" }
+        body.push("\"type\":${std.json.encode(kind)},\"instructions\":${std.json.encode(q.instructions)}")
+        if q.kind != "bool" {
+            let choice = q.kind == "choice"
+            if openai { body.push(if choice { ",\"choices\":[" } else { ",\"levels\":[" }) }
+            else { body.push(if choice { ",\"criteria\":{" } else { ",\"criteria\":[" }) }
+            for j in 0..q.options.len() {
+                if j != 0 { body.push(",") }
+                let label = std.json.encode(q.options[j])
+                if openai {
+                    if choice { body.push("{\"value\":$label}") } else { body.push("{\"label\":$label}") }
+                } else if choice { body.push("$label:$label") } else { body.push(label) }
+            }
+            body.push(if !openai && choice { "}" } else { "]" })
+        }
+        body.push("}")
+    }
+    body.push(if openai { "]}" } else { "}}" })
+    body
+}
+
+priv fn prediction(move name: str, item: std.json.Cursor, openai: bool) -> Prediction fails { std.json.Bad, jsonrpc.RpcError } {
+    let kind = item.field("type")?.as_str()?
+    if kind == "refusal" { fail invalid("classifier refused a question") }
+    if kind == (if openai { "predicate" } else { "noul" }) {
+        let probability = item.field(if openai { "probability" } else { "noul" })?.as_f64()?
+        return Prediction { name, kind: "bool", probability: .Some(probability) }
+    }
+    let confidence = item.field("confidence")?.as_f64()?
+    if kind == "score" { return Prediction { name, kind, score: .Some(item.field("score")?.as_f64()?), confidence: .Some(confidence) } }
+    if kind != "choice" { fail invalid("unexpected classifier answer type") }
+    let values = item.field("probabilities")?
+    let probs = Map.new<str, f64>()
+    loop {
+        let (key, value) = if openai {
+            let .Some(v) = values.next_elem()? else { break }
+            (v.field("value")?.as_str()?, v.field("probability")?.as_f64()?)
+        } else {
+            let .Some(f) = values.next_field()? else { break }
+            (f.key_str()?, f.value.as_f64()?)
+        }
+        if probs.len() >= 32 || probs.contains(key) { fail invalid("unexpected or repeated classifier option") }
+        probs.insert(move key, value)
+    }
+    Prediction { name, kind, choice: .Some(item.field("choice")?.as_str()?), probabilities: .Some(move probs), confidence: .Some(confidence) }
+}
+
+priv fn classifier_response(c: Classification, raw: [u8]) -> Predictions fails { jsonrpc.RpcError } {
+    // The worker appends three HTTP status digits after the response body.
+    if raw.len() < 3 { fail invalid("missing classifier HTTP status") }
+    let end = raw.len() - 3
+    let status = std.text.from_utf8_lossy(raw[end..])
+    if status == "401" || status == "403" { fail invalid("classifier authorization failed") }
+    if status == "429" { fail invalid("classifier rate limited") }
+    if status != "200" { fail invalid("classifier HTTP request failed") }
+    try {
+        let docs = std.json.Cursor.new(raw[0..end])
+        let .Some(doc) = docs.next_doc()? else { fail invalid("empty classifier response") }
+        if docs.next_doc()?.is_some() { fail invalid("multiple classifier responses") }
+        unique_json(doc, 0)?
+        if doc.get_field("model")? is .Some(reported) {
+            let model = reported.as_str()?
+            let wire = std.text.split_once(c.model, "/") catch { std.NotFound {} => fail invalid("missing provider") }
+            if model != wire.after && model != c.model { fail invalid("classifier returned a different model") }
+        }
+        let items = doc.field("answers")?
+        let answers = Vec.with_capacity<Prediction>(c.questions.len())
+        if c.model == LUNA {
+            while items.next_elem()? is .Some(item) {
+                if answers.len() >= c.questions.len() { fail invalid("extra classifier answer") }
+                answers.push(prediction(item.field("name")?.as_str()?, item, true)?)
+            }
+        } else {
+            while items.next_field()? is .Some(f) {
+                if answers.len() >= c.questions.len() { fail invalid("extra classifier answer") }
+                answers.push(prediction(f.key_str()?, f.value, false)?)
+            }
+        }
+        // Metering is optional. Missing or unusable counts are not zero cost.
+        let input_tokens: Option<u64> = try {
+            .Some(doc.field("usage")?.field("input_tokens")?.as_u64()?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        Predictions { model: c.model.clone(), answers, input_tokens }
+    } catch {
+        std.json.Bad { .. } => fail invalid("invalid classifier response"),
+        _ => ?,
+    }
+}
