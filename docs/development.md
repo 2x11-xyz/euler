@@ -42,8 +42,8 @@ python3 tests/visits.py
 It recalculates the conversion rates, replays the experiment with one and two
 workers at a time, and checks that Euler rejects invalid citations.
 
-For the other process tests, build the test host. Only this executable looks
-for a local test provider.
+For the other process tests, build the test host from `src/test_host.blood`.
+Only this executable looks for a local test provider.
 
 ```sh
 mkdir -p target
