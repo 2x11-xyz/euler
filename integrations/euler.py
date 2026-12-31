@@ -144,8 +144,10 @@ class Session:
 def run(tasks, *, concurrency=1, model=None, thinking=None, cwd=None, approve=None, cancel=None):
     """Return one status and private journal path per prompt, in input order.
 
-    approve(index, proposal) returns True to approve once, False to deny or
-    None to pause (default). A set cancellation event also stops queued work.
+    Edits and unsandboxed commands run automatically unless EULER_ASK=1
+    pauses them or you supply approve(index, proposal). Return True to
+    approve once, False to deny or None to pause. A set cancellation event
+    also stops queued work.
     """
 
     if not isinstance(tasks, (list, tuple)) or not all(isinstance(t, str) and t.strip() for t in tasks):
@@ -158,6 +160,8 @@ def run(tasks, *, concurrency=1, model=None, thinking=None, cwd=None, approve=No
     options = {k: v for k, v in dict(model=model, thinking=thinking).items() if v is not None}
     if not all(isinstance(v, str) for v in options.values()):
         raise TypeError("model and thinking must be strings")
+    if approve is not None:
+        options["ask"] = True
     tasks = tuple(tasks)
     results = [dict(state="cancelled", journal=None) for _ in tasks]
     active = {}

@@ -172,7 +172,7 @@ priv fn cli(program: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs,
     let interactive = args.is_empty() && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) &&
         std.sys.Stdio.is_tty(2) && (program != SELF || signed_in())
     if args.len() == 1 && args[0] == "--version" {
-        std.sys.Stdio.write_out("Euler v0.1.0-alpha.1\n")?
+        std.sys.Stdio.write_out("Euler v0.1.0-alpha.2\n")?
         return 0
     }
     if args.is_empty() && !interactive {
@@ -188,7 +188,7 @@ priv fn cli(program: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs,
     let enabled = args.len() == 3 && args[0] == "rpc" && (args[2] == "--live" || args[2] == "--code")
     let prompt = coding_args(args)
     if !interactive && !decisions && !retry && !follow && !valid && !evaluation && !enabled && !prompt.is_some() {
-        let usage = "euler [--model ID] [--thinking LEVEL] \"Fix the failing test\"\n    Work in this project; approve edits and commands\n    ID: ChatGPT model with or without openai/ (default: $MODEL)\n    LEVEL: low, medium, high or xhigh (default: $THINKING)\neuler --stream               One JSON request on stdin, text deltas and usage on stdout (OPENAI_API_KEY)\neuler --version               Show the installed version\neuler models                  List ChatGPT models\neuler verify JOURNAL.jsonl    Check the evidence and explain decisions\n    --decisions                Research decisions without provider traces\neuler evaluate JOURNAL.jsonl POLICY.json    Compare actions offline\neuler login | logout          Connect or disconnect ChatGPT\neuler classify SPEC.json      Ask a decision model (uses API quota)\neuler run SPEC.json           Run live workers (uses ChatGPT quota)\neuler status JOURNAL.jsonl    Show progress and remaining attempts\neuler resume JOURNAL.jsonl    Continue live work; --retry-uncertain permits repeat charges\neuler resume JOURNAL.jsonl \"Follow-up\"    Ask another question after a coding answer\neuler rpc JOURNAL.jsonl [--live|--code]    Research or coding RPC; offline by default\nTry: ./euler verify examples/visits.jsonl"
+        let usage = "euler [--model ID] [--thinking LEVEL] \"Fix the failing test\"\n    Use trusted projects only. Euler edits files and runs unsandboxed commands as you.\n    Set EULER_ASK=1 to review each edit and command in a new session.\n    ID: ChatGPT model with or without openai/ (default: $MODEL)\n    LEVEL: low, medium, high or xhigh (default: $THINKING)\neuler --stream               One JSON request on stdin, text deltas and usage on stdout (OPENAI_API_KEY)\neuler --version               Show the installed version\neuler models                  List ChatGPT models\neuler verify JOURNAL.jsonl    Check the evidence and explain decisions\n    --decisions                Research decisions without provider traces\neuler evaluate JOURNAL.jsonl POLICY.json    Compare actions offline\neuler login | logout          Connect or disconnect ChatGPT\neuler classify SPEC.json      Ask a decision model (uses API quota)\neuler run SPEC.json           Run live workers (uses ChatGPT quota)\neuler status JOURNAL.jsonl    Show progress and remaining attempts\neuler resume JOURNAL.jsonl    Continue live work; --retry-uncertain permits repeat charges\neuler resume JOURNAL.jsonl \"Follow-up\"    Ask another question after a coding answer\neuler rpc JOURNAL.jsonl [--live|--code]    Research or coding RPC; offline by default\nTry: ./euler verify examples/visits.jsonl"
         if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
             std.sys.Stdio.write_out("$usage\n")?
             return 0
@@ -198,10 +198,12 @@ priv fn cli(program: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs,
     }
     try {
         if interactive {
-            let task = ask_task("Euler · trusted projects only. Prompts and file context go to OpenAI using ChatGPT quota.\nEnter a task, or press Enter to exit.\n> ")?
+            let ask = ask_enabled()?
+            let task = ask_task("Euler · trusted projects only. Euler edits files and runs commands as you, without a sandbox.\nPrompts and file context go to OpenAI using ChatGPT quota.\nEnter a task, or press Enter to exit.\n> ")?
             if task.is_empty() { return 0 }
-            coding_prompt(CodeRequest { prompt: move task }, program, true)?
+            coding_prompt(CodeRequest { prompt: move task, ask }, program, true)?
         } else if move prompt is .Some(task) {
+            task.ask = ask_enabled()?
             coding_prompt(move task, program)?
         } else if evaluation {
             evaluate_file(args[1], args[2])?

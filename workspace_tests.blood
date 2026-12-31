@@ -64,7 +64,10 @@ test "workspace search and direct reads refuse aliases, hidden files and sensiti
         let dir = "workspace-read-$pid-$seed"
         std.sys.Fs.create_dir_mode(dir, 448)?
         defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let listing = Action { tool: "search", basis: "inspect", path: dir.clone() }
+        assert file_action(listing)? == "No visible files or directories."
         std.sys.Fs.create_dir_mode("$dir/src", 448)?
+        assert file_action(listing)? == "$dir/src/\n"
         let path = "$dir/src/code"
         std.sys.Fs.write(path, std.bytes.of_str("first\nsecond [x]\n"))?
         std.sys.Fs.symlink("src", "$dir/alias")?

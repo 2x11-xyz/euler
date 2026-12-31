@@ -62,6 +62,7 @@ finally:
 if not __debug__:
     raise RuntimeError('enable assertions')
 signal.alarm(30)
+os.environ.pop('EULER_ASK', None)
 
 with TemporaryDirectory() as tmp:
     home = Path(tmp)
@@ -129,7 +130,15 @@ with TemporaryDirectory() as tmp:
     os.environ.update(setup(home, EDIT, per_session=True))
     work = home / 'work'
     source = work / 'calc.py'
+    original = source.read_text()
+    automatic, = euler.run(['Fix addition'], cwd=work)
+    assert automatic['state'] == 'complete' and 'token' not in automatic
+    assert source.read_text() == original.replace('a-b', 'a+b')
+    source.write_text(original)
+
+    os.environ['EULER_ASK'] = '1'
     paused, = euler.run(['Fix addition'], cwd=work)
+    del os.environ['EULER_ASK']
     assert paused['state'] == 'approval' and paused['proposal'] == EDIT
     assert 'token' not in paused and 'a-b' in source.read_text()
     with euler.Session(paused['journal'], cwd=work) as s:

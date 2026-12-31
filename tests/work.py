@@ -108,9 +108,12 @@ def invalid(root):
     bad = [{}, dict(max_calls=1), dict(checkpoint_every=1), dict(valid, max_calls=0),
            dict(valid, max_calls=101), dict(valid, checkpoint_every=0), dict(valid, checkpoint_every=2)]
     bad += [dict(valid, edit_paths=[path]) for path in ('', '../calc.py', '/calc.py', 'a/../calc.py')]
+    with server(root, EULER_ASK='1') as p:
+        call(p, 'start', dict(prompt='Fix addition', work=valid), error='work')
     with server(root) as p:
         for work in bad:
             call(p, 'start', dict(prompt='Fix addition', work=work), error='work')
+        call(p, 'start', dict(prompt='Fix addition', work=valid, ask=True), error='work')
         assert not (root / 'calls').exists()
         call(p, 'start', dict(prompt='Finish', work=valid))
         progress(p, 'complete', 1, 1)
@@ -129,6 +132,9 @@ def interrupted(root):
     # Power loss after the edit but before the result was persisted.
     journal.write_bytes(b''.join(entries[:-1]))
     source.write_text('a-b\n')  # A second application would be visible.
+    with server(root, EULER_ASK='1') as p:
+        call(p, 'resume', error='automatic')
+        call(p, 'resolve', dict(token=stopped(p, 'unknown')['token'], output='Reverted'), error='automatic')
     with server(root) as p:
         unknown = stopped(p, 'unknown')
         call(p, 'resume', {}, error='unknown tool')

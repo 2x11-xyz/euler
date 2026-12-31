@@ -1,6 +1,6 @@
 Package {
     name: "euler"
-    version: "0.1.0-alpha.1"
+    version: "0.1.0-alpha.2"
     toolchain: "0.0.26"
     entry: "euler.main"
     ffi: Ffi { symbols: ["flistxattr", "tcflush"] }

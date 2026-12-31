@@ -4,7 +4,7 @@ namespace euler
 priv struct Control {
     log: Ledger = Ledger {}, live_key: Option<str> = .None,
     classifier_keys: Vec<str> = [],
-    authenticated: bool = false, code_root: str = "",
+    authenticated: bool = false, code_root: str = "", ask: bool = false,
     running: bool = false, failure: Option<str> = .None,
     // A coding response can settle before worker EOF or user cancellation.
     settled_usage: Option<Usage> = .None,

@@ -1,4 +1,5 @@
 """Offline stop attribution through the real coding RPC, CLI and journal."""
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import signal
@@ -169,20 +170,54 @@ def legacy_capacity(root):
         call(p, 'prompt', dict(prompt='Another', cursor=done['cursor']), error='journal full')
 
 
-def command(root, argv, reason):
-    setup(root, dict(tool='run', argv=argv, basis='Check the command'))
+@contextmanager
+def command(root, action, ask):
+    setup(root, action)
     with server(root) as p:
-        start(p)
-        grant = stopped(p, 'approval')
-        call(p, 'approve', dict(token=grant['token']))
+        if ask:
+            start(p)
+            grant = stopped(p, 'approval')
+            assert grant['proposal'] == action
+            call(p, 'approve', dict(token=grant['token']))
+        else:
+            call(p, 'start', dict(prompt='Check the command'))
+        yield p
+
+
+def spawn_failure(root, ask):
+    action = dict(tool='run', argv=['/not-an-installed-command'], basis='Check the command')
+    with command(root, action, ask) as p:
         lost = stopped(p, 'unknown')
-        assert lost['stop_reason'] == reason
+        assert lost['stop_reason'] == 'command_failed'
     with server(root) as p:
         call(p, 'resume', error='unknown tool')
         call(p, 'resolve', dict(token=lost['token'], output='Inspected; nothing changed'))
         stopped(p, 'complete')
     history = json.loads((root / 'calls').read_text().splitlines()[-1])['history']
-    assert history == [grant['proposal'], {'human_resolution': 'Inspected; nothing changed'}]
+    assert history == [action, {'human_resolution': 'Inspected; nothing changed'}]
+
+
+def bounded_result(root, expression, marker):
+    action = dict(tool='run', basis='Check output', argv=[sys.executable, '-c',
+                  f"print({expression}, end=''); raise SystemExit(9)"])
+    with command(root, action, False) as p:
+        stopped(p, 'complete')
+    output = json.loads((root / 'calls').read_bytes().splitlines()[-1])['history'][-1]['output']
+    assert output.startswith('exit 9\n') and marker in output
+    assert 'Bearer example' not in (root / 'journal.jsonl').read_text()
+
+
+def noisy_command(root, ask):
+    script = "print('x' * 100000, flush=True); open('finished','a').write('1'); raise SystemExit(7)"
+    action = dict(tool='run', argv=[sys.executable, '-c', script], basis='Check noisy command')
+    with command(root, action, ask) as p:
+        assert stopped(p, 'complete')['attempts'] == 2
+    assert (root / 'work/finished').read_text() == '1'
+    history = json.loads((root / 'calls').read_bytes().splitlines()[-1])['history']
+    output = history[-1]['output']
+    assert history[0] == action and output.startswith('exit 7\n') and '[truncated]' in output
+    assert 'x' * 100 in output and len(output) < 24576
+    assert '[truncated]' in verify(root)
 
 
 if __name__ == '__main__':
@@ -197,10 +232,15 @@ if __name__ == '__main__':
     for mode in ('cancel', 'signal', 'eof', 'kill'):
         with tempfile.TemporaryDirectory() as tmp:
             interruption(Path(tmp), mode)
-    for argv, reason in [(['/not-an-installed-command'], 'command_failed'),
-                         ([sys.executable, '-c', 'print("x" * 16384)'], 'command_output_limit')]:
+    for expression, marker in [('chr(10)*12287', '[truncated]'), ('chr(1)*4095', '[truncated]'),
+                               ('chr(34)*12285', '[truncated]'), ("'Bear'+'er example'", 'withheld'),
+                               ("'x'*16360 + chr(34) + 'gh'+'p_' + chr(34) + 'x'*50", 'withheld')]:
         with tempfile.TemporaryDirectory() as tmp:
-            command(Path(tmp), argv, reason)
+            bounded_result(Path(tmp), expression, marker)
+    for case in (spawn_failure, noisy_command):
+        for ask in (False, True):
+            with tempfile.TemporaryDirectory() as tmp:
+                case(Path(tmp), ask)
     with tempfile.TemporaryDirectory() as tmp:
         legacy_capacity(Path(tmp))
     print('PASS: durable stop categories, crash uncertainty, replay, cancellation and consent')

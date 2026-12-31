@@ -16,21 +16,38 @@ FINAL = dict(EDIT, on_success='Changed subtraction to addition. No tests run.')
 
 
 def pane(root, approve):
-    env = setup(root, FINAL)
+    if approve is None:
+        run = dict(tool='run', argv=['python3', '-c', 'print(123)'], basis='Check Python')
+        env = setup(root, run, FINAL)
+    else:
+        env = setup(root, FINAL)
+        env['EULER_ASK'] = '1'
     env.update(HERDR_ENV='1', HERDR_BIN_PATH='/usr/bin/true', HERDR_PANE_ID='1', HERDR_SOCKET_PATH='unused')
     (root / 'euler').symlink_to(FIXTURE)
     client = root / 'integrations'
     client.mkdir()
     for name in ('herdr.py', 'euler.py'):
         shutil.copy(BIN.parent / 'integrations' / name, client)
+    if approve == 'no-tty':
+        proc = sp.run([sys.executable, client / 'herdr.py', 'Fix addition'], cwd=root / 'work',
+                      env=env, stdin=sp.DEVNULL, capture_output=True, timeout=5)
+        assert proc.returncode and b'interactive terminal' in proc.stderr
+        assert 'a-b' in (root / 'work/calc.py').read_text()
+        return
     with terminal(root, env, client / 'herdr.py', 'Fix addition', binary=sys.executable) as (p, fd):
-        preview = read_until(fd, b'Enter to deny:')
-        assert b'a-b' in preview and b'a+b' in preview and FINAL['on_success'].encode() not in preview
-        os.write(fd, b'yes\n' if approve else b'\n')
-        answer = read_until(fd, (FINAL['on_success'] if approve else DONE['answer']).encode())
-        assert (FINAL['on_success'].encode() in answer) == approve
+        if approve is not None:
+            preview = read_until(fd, b'Enter to deny:')
+            assert b'a-b' in preview and b'a+b' in preview and FINAL['on_success'].encode() not in preview
+            os.write(fd, b'yes\n' if approve else b'\n')
+        applied = approve is not False
+        answer = read_until(fd, (FINAL['on_success'] if applied else DONE['answer']).encode())
+        assert (FINAL['on_success'].encode() in answer) == applied
+        if approve is None:
+            assert b'Enter to deny:' not in answer and b'opaque-canary' not in answer
+            assert b'Check Python' in answer and b'exit 0\\n123' in answer
+            assert answer.index(b'edited calc.py') < answer.index(FINAL['on_success'].encode())
         assert p.wait(timeout=3) == 0
-    assert ('a+b' in (root / 'work/calc.py').read_text()) == approve
+    assert ('a+b' in (root / 'work/calc.py').read_text()) == applied
 
 
 def applied(root):
@@ -108,7 +125,7 @@ def uncertain(root):
 if __name__ == '__main__':
     if not __debug__: raise RuntimeError('enable assertions')
     signal.alarm(20)
-    for approve in (False, True):
+    for approve in (None, False, True, 'no-tty'):
         with tempfile.TemporaryDirectory() as temp:
             pane(Path(temp), approve)
     for case in (applied, lambda r: refused(r, 'denied'), lambda r: refused(r, 'stale'), invalid_target, uncertain):

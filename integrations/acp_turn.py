@@ -106,9 +106,25 @@ async def run_turn(session, text, update, ask, options, on_started) -> str:
             return await asyncio.shield(pending)
         except asyncio.CancelledError:
             await pending
+            if method == "start":
+                on_started()
             raise
 
+    cursor = None
     pending = None
+
+    async def drain(status):
+        nonlocal cursor, pending
+        while cursor < status["cursor"]:
+            event = (await call("event", id=cursor + 1))["event"]["Code"]["0"]
+            cursor += 1
+            pending = render_event(cursor, event, session._cwd, pending, update)
+        if pending and status["state"] == "unknown":
+            notice = "Outcome unknown. Inspect the workspace before resuming."
+            update(sessionUpdate="tool_call_update", toolCallId=pending["toolCallId"],
+                   status="failed", content=pending["content"] + _content(notice))
+            pending = None
+
     try:
         status = await call("status")
         cursor = status["cursor"]
@@ -123,10 +139,7 @@ async def run_turn(session, text, update, ask, options, on_started) -> str:
         while True:
             await asyncio.sleep(.05)
             status = await call("status")
-            while cursor < status["cursor"]:
-                cursor += 1
-                event = (await call("event", id=cursor))["event"]["Code"]["0"]
-                pending = render_event(cursor, event, session._cwd, pending, update)
+            await drain(status)
             state = status["state"]
             if state == "approval":
                 if not pending or pending["toolCallId"] != str(cursor) or pending["rawInput"] != status["proposal"]:
@@ -142,5 +155,11 @@ async def run_turn(session, text, update, ask, options, on_started) -> str:
                     update(sessionUpdate="agent_message_chunk", content=dict(type="text", text="Stopped: " + status["stop_reason"]))
                 raise RuntimeError("Euler turn did not complete")
     except asyncio.CancelledError:
-        await call("cancel")
+        # A write can settle between polls. Report it before ending the turn.
+        stopped = await call("cancel")
+        if cursor is not None:
+            await drain(stopped)
+            if pending:
+                update(sessionUpdate="tool_call_update", toolCallId=pending["toolCallId"],
+                       status="failed", content=pending["content"] + _content("Cancelled before execution."))
         raise

@@ -33,16 +33,34 @@ def safe(text):
 
 def run(call, prompt):
     status = call('start', prompt=prompt)
+    cursor = 0
+    pending = None
     while True:
+        # A whole action may have completed between status polls.
+        while cursor < status['cursor']:
+            cursor += 1
+            event = call('event', id=cursor)['event']['Code']['0']
+            if 'Proposal' in event:
+                action = event['Proposal']['action']
+                if action['tool'] in ('edit', 'run'):
+                    pending = cursor
+                    action.pop('on_success', None)
+                    print(f'Action #{cursor}:', json.dumps(action, indent=2), flush=True)
+            elif pending and 'Result' in event:
+                print(f'Result for #{pending}:', json.dumps(event['Result']['output']), flush=True)
+                pending = None
+            elif 'Denied' in event:
+                pending = None
         state = status['state']
         if state == 'running':
             time.sleep(0.2)
             status = call('status')
         elif state == 'approval':
+            if not sys.stdin.isatty() or not sys.stdout.isatty():
+                sys.exit('Approvals require an interactive terminal.')
+            if pending != cursor:
+                sys.exit('Missing matching proposal.')
             report('blocked')
-            action = status['proposal']
-            action.pop('on_success', None)
-            print(json.dumps(action, indent=2), flush=True)
             termios.tcflush(sys.stdin, termios.TCIFLUSH)  # Discard typeahead from earlier prompts.
             allow = input('Approve this action? Type yes to allow, Enter to deny: ') == 'yes'
             report('working')
@@ -68,8 +86,6 @@ def main():
     if os.getenv('HERDR_ENV') != '1' or not all(os.getenv(k) for k in (
             'HERDR_BIN_PATH', 'HERDR_PANE_ID', 'HERDR_SOCKET_PATH')):
         sys.exit('Run inside a Herdr pane, or use euler directly.')
-    if not sys.stdin.isatty() or not sys.stdout.isatty():
-        sys.exit('Approvals require an interactive terminal.')
     for sig in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, signal.default_int_handler)
 

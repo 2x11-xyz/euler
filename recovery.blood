@@ -61,7 +61,7 @@ priv fn resume(path: str, retry: bool, program: str, follow: str) -> u8
     defer std.sys.Fs.close_quiet(move fd)
     let log = restore(fd, path, true)?
     if coding(log) {
-        let c = Control { log, code_root: workspace_id()?, authenticated: program != SELF || signed_in() }
+        let c = Control { log, code_root: workspace_id()?, authenticated: program != SELF || signed_in(), ask: ask_enabled()? }
         if !follow.is_empty() {
             let cursor = c.log.entries.len()
             prompt_code(mut c, cursor, follow.clone())?
@@ -101,7 +101,10 @@ priv fn status(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.
         let state = code_status(Control { log })?
         std.sys.Stdio.write_out("Coding: ${state.state} · ${state.turn_attempts}/${state.max_calls} calls this turn, ${state.attempts} total, cursor ${state.cursor}\n")?
         if state.stop_reason is .Some(reason) { std.sys.Stdio.write_out("Stopped: $reason\n")? }
-        if state.proposal is .Some(action) { show_action(action) }
+        if state.proposal is .Some(action) {
+            if state.state == "ready" { std.sys.Stdio.write_out("Not started; resume will execute this action.\n")? }
+            show_action(action)
+        }
         return 0
     }
     if classifying(log) {

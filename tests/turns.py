@@ -1,4 +1,5 @@
 """Exercise coding follow-ups against the native RPC host with an isolated provider."""
+import hashlib
 import json
 import signal
 import subprocess as sp
@@ -7,6 +8,53 @@ from pathlib import Path
 
 from coding import DONE, EDIT, server, setup, start, stopped, verify
 from rpc import BIN, FIXTURE, call
+
+
+def autonomous(root):
+    edit = dict(EDIT, on_success='Fixed addition.')
+    run = dict(tool='run', argv=['python3', '-c', 'from calc import add; print(add(2,3))'], basis='Check result')
+    setup(root, edit, run)
+    with server(root) as p:
+        call(p, 'start', dict(prompt='Fix addition'))
+        done = stopped(p, 'complete')
+        assert done['answer'] == edit['on_success'] and done['attempts'] == 1
+        assert 'a+b' in (root / 'work/calc.py').read_text()
+    with server(root) as p:
+        assert call(p, 'resume') == done
+        call(p, 'prompt', dict(prompt='Verify it', cursor=done['cursor']))
+        assert stopped(p, 'complete')['attempts'] == 3 and call(p, 'results') == DONE
+    journal = root / 'journal.jsonl'
+    rows = journal.read_bytes().splitlines()
+    events = [json.loads(row)['event']['Code']['0'] for row in rows]
+    begin = events[0]['Begin']
+    assert begin['autonomous'] is True and 'Edits and commands require approval.' not in begin['profile']['system']
+    for i, action in ((2, edit), (7, run)):
+        assert events[i]['Proposal']['action'] == action and events[i + 1]['Started']['automatic'] is True
+        result = events[i + 2]['Result']
+        if action == edit:
+            assert result['answer'] == edit['on_success']
+        else:
+            assert 'exit 0\n5' in result['output']
+    assert verify(root).count('Started automatically') == 2
+    first = json.loads(rows[0])
+    for marker in (False, None):
+        first['event']['Code']['0']['Begin']['autonomous'] = marker
+        journal.write_text(json.dumps(first) + '\n')
+        assert sp.run([BIN, 'status', journal], capture_output=True).returncode != 0
+    first = json.loads(rows[0])
+    first['event']['Code']['0']['Begin']['work'] = dict(max_calls=20, checkpoint_every=1)
+    journal.write_text(json.dumps(first) + '\n')
+    assert sp.run([BIN, 'status', journal], capture_output=True).returncode != 0
+    for kind in ('Started', 'Denied'):
+        row = json.loads(rows[3])
+        row['event']['Code']['0'] = {kind: dict(token=events[3]['Started']['token'])}
+        journal.write_bytes(b'\n'.join([*rows[:3], json.dumps(row).encode(), b'']))
+        assert sp.run([BIN, 'status', journal], capture_output=True).returncode != 0
+    journal.write_bytes(b'\n'.join(rows[:4]) + b'\n')
+    with server(root, EULER_ASK='1') as p:
+        unknown = stopped(p, 'unknown')
+        call(p, 'resolve', dict(token=unknown['token'], output='Inspected'), error='automatic')
+        assert call(p, 'status') == unknown
 
 
 def followup(root):
@@ -85,6 +133,13 @@ with (root / 'contracts').open('a') as out:
     first = json.loads(rows[0])
     begin = first['event']['Code']['0']['Begin']
     system = begin['profile']['system']
+    # The alpha.1 Begin must still open without any new policy fields.
+    assert set(begin) <= {'key', 'root', 'prompt', 'profile', 'work'} and begin.get('work') is None
+    assert hashlib.sha256(system.encode()).hexdigest() == 'afa3d94203eef624b5195659015517b18343d62b4822f8266b8d4b9bbb738c39'
+    begin['autonomous'] = True
+    journal.write_text(json.dumps(first) + '\n')
+    assert sp.run([BIN, 'status', journal], capture_output=True).returncode != 0
+    del begin['autonomous']
     previous = system.split(' Group independent replacements')[0]
     assert previous != system
     begin['profile']['system'] = previous
@@ -189,7 +244,7 @@ def cli(root):
 if __name__ == '__main__':
     if not __debug__: raise RuntimeError('enable assertions')
     signal.alarm(30)
-    for case in (followup, recovery, cli, budget, legacy_limit, pinned_resume):
+    for case in (autonomous, followup, recovery, cli, budget, legacy_limit, pinned_resume):
         with tempfile.TemporaryDirectory() as temp:
             case(Path(temp))
     print('PASS: follow-ups, context order, fresh approval, replay, CLI, retry, stale cursors and current/legacy budgets')

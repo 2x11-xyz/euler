@@ -138,7 +138,8 @@ priv fn live_rpc(path: str, program: str, code: bool) -> u8
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 384)?
     defer std.sys.Fs.close_quiet(move fd)
     let c = Control { log: restore(fd, path, true)?, live_key: .Some("euler-${std.sys.Clock.wall().ns}"),
-        classifier_keys: if code { [] } else { classifier_keys() }, code_root: if code { workspace_id()? } else { "" } }
+        classifier_keys: if code { [] } else { classifier_keys() }, code_root: if code { workspace_id()? } else { "" },
+        ask: code && ask_enabled()? }
     if !c.log.entries.is_empty() && code != coding(c.log) { fail invalid("journal does not match RPC mode") }
     let st = std.sys.zero_stat()
     if (std.os.Libc.fstat(1, mut st) ?? -1) != 0 || (std.sys.stat_mode(st) & 0xf000) != 0x1000 {

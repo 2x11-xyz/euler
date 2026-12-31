@@ -23,13 +23,13 @@ priv fn launch_command(mut jobs: Vec<Job>, a: Action, id: u64)
     let program = a.argv[0]
     let cmd = std.sys.command(if program.contains("/") { program.clone() } else { "/usr/bin/$program" })
     for i in 1..a.argv.len() { cmd.args.push(a.argv[i].clone()) }
-    // An approved command runs as the user, not in a sandbox. No shell,
+    // Commands run as the user, not in a sandbox. No implicit shell,
     // interactive stdin, provider tokens or inherited development environment.
     cmd.env = .Some(["PATH=/usr/bin:/bin", "LANG=C.UTF-8"])
     cmd.timeout_ns = COMMAND_NS
     let pipes = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(cmd, pipes) catch {
-        std.sys.IoError { .. } => fail stop_error("command_failed", "cannot launch approved command"),
+        std.sys.IoError { .. } => fail stop_error("command_failed", "cannot launch command"),
     }
     jobs.push_linear(Job { id, child, prompt: "", started: std.sys.Clock.now(), pending: std.bytes.Bytes.new(), stream: Stream {} })
 }
@@ -43,16 +43,22 @@ priv fn command_result(mut jobs: Vec<Job>) -> Option<str>
         _ => ?,
     }
     if n != 0 {
-        if jobs[0].pending.len() + n > MAX_TEXT { fail stop_error("command_output_limit", "command output limit reached; outcome unknown") }
-        jobs[0].pending.push_bytes(chunk.view_of())
+        // Drain noisy commands to a known exit. One extra byte marks truncation.
+        let room = FILE_OUTPUT + 1 - jobs[0].pending.len()
+        if room > 0 { jobs[0].pending.push_bytes(chunk.view_range(0, std.num.min(room, n))) }
         return .None
     }
     if jobs[0].child.wait_within(20_000_000)?.is_none() { return .None }
     let job = jobs.remove(0) catch { std.NotFound {} => fail invalid("missing command") }
     let status = std.sys.IoChild.close_exit(move job.child)?
+    let outcome = if status is .Code { code } { "exit $code\n" } else { "command terminated abnormally\n" }
     let text = std.bytes.Bytes.into_str_lossy(move job.pending)
-    if status is .Code { code } { return .Some("exit $code\n$text") }
-    .Some("command terminated abnormally\n$text")
+    // Truncation can split a quoted marker. Validate exactly what will be logged.
+    let preview = workspace_output("$outcome$text")
+    check_sensitive(preview, .Source) catch {
+        jsonrpc.RpcError { .. } => return .Some("${outcome}Output withheld: credential-like data."),
+    }
+    .Some(move preview)
 }
 
 priv fn tool_result(mut log: Ledger, move output: str) fails { jsonrpc.RpcError } {
@@ -73,14 +79,13 @@ priv fn propose(mut c: Control, move stream: Stream, id: u64)
     let base = if action.tool == "edit" { file_version(action.path) ?? "" } else { "" }
     if action.tool == "edit" && (base == "missing") != action.before.is_empty() { base = "" }
     trace.attempt = .Some(id)
-    let automatic = !base.is_empty() && granted(c.log, action)
-    let pause = action.tool == "finish" || (needs_consent(action) && (action.tool != "edit" || !base.is_empty()))
+    let execute = requires_start(action, base)
+    let automatic = execute && granted(c.log, action)
+    let pause = action.tool == "finish" || execute
     let _ = record(mut c.log, .Code(.Proposal { action, base }), .Some(move trace))?
-    if automatic {
-        // Persist the exact proposal and grant before the next sweep may edit.
-        let token = code_token(c.log)?
-        let _ = append(mut c.log, .Code(.Started { token, automatic: .Some(true) }))?
-    } else if pause { c.running = false }
+    // Both events are synced before the next sweep can touch the workspace.
+    if automatic { start_automatic(mut c.log)? }
+    else if pause { c.running = false }
 }
 
 // Execute at most one step per sweep, returning to the existing signal/RPC
@@ -106,14 +111,14 @@ priv fn code_step(mut c: Control, fd: std.os.Fd, mut jobs: Vec<Job>, cmd: std.sy
     let before = c.log.entries.len()
     let last = step(c.log)?
     if last is .Started { .. } {
-        let .Proposal { action, base } = step(c.log, 1)? else { fail invalid("missing approved proposal") }
+        let .Proposal { action, base } = step(c.log, 1)? else { fail invalid("missing proposal") }
         if action.tool == "run" {
             if jobs.is_empty() { launch_command(mut jobs, action, before)? }
             let .Some(output) = command_result(mut jobs) catch {
                 std.sys.IoError { .. } => fail stop_error("io_error", "command I/O failed; outcome unknown"),
                 _ => ?,
             } else { return }
-            tool_result(mut c.log, move output)?
+            let _ = append(mut c.log, .Code(.Result { output, answer: .None }))?
         } else {
             let output = file_action(action, base) catch {
                 jsonrpc.RpcError { message, .. } => "Edit refused: $message",
@@ -125,7 +130,7 @@ priv fn code_step(mut c: Control, fd: std.os.Fd, mut jobs: Vec<Job>, cmd: std.sy
         if action.tool == "edit" {
             tool_result(mut c.log, "Invalid or inaccessible edit target; no change made.")?
         } else {
-            if needs_consent(action) || action.tool == "finish" { fail invalid("unexpected coding step") }
+            if action.tool == "run" || action.tool == "finish" { fail invalid("unexpected coding step") }
             let output = file_action(action) catch {
                 jsonrpc.RpcError { message, .. } => "Read refused: $message",
                 std.sys.IoError { .. } => "Cannot read that path.",
