@@ -1,0 +1,418 @@
+namespace euler_ai
+
+priv fn gemini_thinking_config(model_id: str, thinking: str) -> (Option<str>, u64) fails { Error } {
+    if model_id.starts_with("gemini-2.5-pro") {
+        if thinking == "none" {
+            fail invalid("google/$model_id does not support thinking=none; use low, medium, high, or xhigh")
+        }
+        let budget: u64 = match thinking {
+            "low" => 1024,
+            "medium" => 4096,
+            "high" => 8192,
+            "xhigh" => 12288,
+            _ => 4096,
+        }
+        return (.Some("{\"includeThoughts\":true,\"thinkingBudget\":$budget}"), budget)
+    }
+    if model_id.starts_with("gemini-2.5") {
+        let budget: u64 = match thinking {
+            "none" => 0,
+            "low" => 1024,
+            "medium" => 4096,
+            "high" => 8192,
+            "xhigh" => 12288,
+            _ => 4096,
+        }
+        if budget == 0 { return (.Some("{\"thinkingBudget\":0}"), 0) }
+        return (.Some("{\"includeThoughts\":true,\"thinkingBudget\":$budget}"), budget)
+    }
+    if is_gemini_3_pro(model_id) {
+        if thinking == "none" {
+            fail invalid("google/$model_id does not support thinking=none; use low, medium, high, or xhigh")
+        }
+        let level = if thinking == "low" { "LOW" }
+            else if thinking == "medium" && model_id.starts_with("gemini-3.1-pro") { "MEDIUM" }
+            else { "HIGH" }
+        return (.Some("{\"includeThoughts\":true,\"thinkingLevel\":\"$level\"}"), 0)
+    }
+    if model_id.starts_with("gemini-3") || model_id.starts_with("gemini-4") || model_id.starts_with("gemini-5") {
+        if thinking == "none" { return (.Some("{\"thinkingLevel\":\"MINIMAL\"}"), 0) }
+        let level = match thinking {
+            "low" => "LOW",
+            "medium" => "MEDIUM",
+            "high" | "xhigh" => "HIGH",
+            _ => "HIGH",
+        }
+        return (.Some("{\"includeThoughts\":true,\"thinkingLevel\":\"$level\"}"), 0)
+    }
+    (.None, 0)
+}
+
+priv fn gemini_thinking_json(model_id: str, thinking: str) -> Option<str> fails { Error } {
+    let (tc, _) = gemini_thinking_config(model_id, thinking)?
+    tc
+}
+
+priv fn gemini_request_body(req: WirePrompt) -> str fails { std.json.Bad, Error } {
+    let (tc, min_budget) = gemini_thinking_config(req.model_id, req.thinking)?
+    let max_tokens = match req.max_output_tokens {
+        .Some(cap) => {
+            if min_budget > 0 && cap <= min_budget {
+                fail invalid("google/${req.model_id} with thinking=${req.thinking} requires max_output_tokens > $min_budget (got $cap); raise max_output_tokens or lower thinking")
+            }
+            cap
+        },
+        .None => if min_budget > 0 { min_budget + 8192 } else { 16384 },
+    }
+    let body = "{"
+    if !req.instructions.is_empty() {
+        body.push("\"systemInstruction\":{\"parts\":[{\"text\":${std.json.encode(req.instructions)}}]},")
+    }
+    body.push("\"contents\":[{\"role\":\"user\",\"parts\":[")
+    if req.coding {
+        let (parts, budget_msg) = coding_parts(req.prompt)?
+        for i in 0..parts.len() {
+            if i != 0 { body.push(",") }
+            body.push("{\"text\":${std.json.encode(parts[i])}}")
+        }
+        body.push(",{\"text\":${std.json.encode(budget_msg)}}")
+    } else {
+        body.push("{\"text\":${std.json.encode(req.prompt)}}")
+    }
+    body.push("]}],\"generationConfig\":{\"maxOutputTokens\":$max_tokens")
+    if tc is .Some(tc_json) {
+        body.push(",\"thinkingConfig\":$tc_json")
+    }
+    body.push("}}")
+    body
+}
+
+@derive(Copy)
+priv struct PartialGeminiUsage {
+    prompt: Option<u64> = .None,
+    candidates: Option<u64> = .None,
+    thoughts: Option<u64> = .None,
+    cached: Option<u64> = .None,
+    total: Option<u64> = .None,
+}
+
+priv struct GeminiState {
+    provider_id: str,
+    expected_model: str,
+    text_mode: bool,
+    id: str = "",
+    model: str = "",
+    model_checked: bool = false,
+    created: bool = false,
+    content: str = "",
+    saw_content: bool = false,
+    saw_thought: bool = false,
+    thoughts: str = "",
+    reasoning: Vec<Artifact> = [],
+    reasoning_bytes: u64 = 0,
+    refused: bool = false,
+    prompt_blocked: bool = false,
+    truncated: bool = false,
+    oversize: bool = false,
+    has_terminal: bool = false,
+    finish_reason: str = "",
+    rejected_err: Option<str> = .None,
+    framing_err: Option<str> = .None,
+    terminal_usage: PartialGeminiUsage = PartialGeminiUsage {},
+    usage: Option<Usage> = .None,
+}
+
+priv fn clear_gemini_payload(mut s: GeminiState) {
+    s.content = ""
+    s.thoughts = ""
+    s.reasoning = Vec.new<Artifact>()
+    s.reasoning_bytes = 0
+}
+
+priv fn is_gemini_refusal(reason: str) -> bool {
+    reason == "SAFETY" || reason == "RECITATION" || reason == "PROHIBITED_CONTENT" ||
+        reason == "BLOCKLIST" || reason == "SPII" || reason == "IMAGE_SAFETY"
+}
+
+priv fn parse_gemini_usage(doc: std.json.Cursor) -> PartialGeminiUsage fails { std.json.Bad, Error } {
+    let .Some(um) = doc.get_field("usageMetadata")? else { return PartialGeminiUsage {} }
+    if is_null_cursor(um) { return PartialGeminiUsage {} }
+    let prompt = opt_u64(um, "promptTokenCount")?
+    let candidates = opt_u64(um, "candidatesTokenCount")?
+    let thoughts = opt_u64(um, "thoughtsTokenCount")?
+    let total = opt_u64(um, "totalTokenCount")?
+    if total is .Some(n) && n > 2_000_000_000 { fail invalid("invalid provider usage") }
+    let cached = opt_u64(um, "cachedContentTokenCount")?
+    if prompt is .Some(v) && v > 1_000_000_000 { fail invalid("invalid provider usage") }
+    if candidates is .Some(v) && v > 1_000_000_000 { fail invalid("invalid provider usage") }
+    if thoughts is .Some(v) && v > 1_000_000_000 { fail invalid("invalid provider usage") }
+    if cached is .Some(v) && v > 1_000_000_000 { fail invalid("invalid provider usage") }
+    if prompt is .Some(inp) && cached is .Some(n) && n > inp {
+        fail invalid("invalid provider usage")
+    }
+    PartialGeminiUsage { prompt, candidates, thoughts, cached, total }
+}
+
+// Normal and failed frames must agree on which output counters are required.
+priv fn unsupported_part(part: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    for key in ["functionResponse", "codeExecutionResult", "inlineData", "fileData"] {
+        if part.get_field(key)? is .Some(v) && !is_null_cursor(v) { return .Some(key.clone()) }
+    }
+    .None
+}
+
+priv fn tool_part(part: std.json.Cursor) -> bool fails { std.json.Bad } {
+    has_non_empty_field(part, "functionCall")? || has_non_empty_field(part, "executableCode")?
+}
+
+priv fn gemini_text(mut s: GeminiState, part: std.json.Cursor) -> (bool, Option<str>) fails { std.json.Bad } {
+    let thought = opt_bool(part, "thought")? ?? false
+    let text = opt_str(part, "text")?
+    if text is .Some(t) && !t.is_empty() {
+        if thought { s.saw_thought = true } else { s.saw_content = true }
+    }
+    (thought, move text)
+}
+
+// Error payloads never produce output. Their parts still tell us which token
+// counters must be present before the provider's accounting can be trusted.
+priv fn failed_parts(mut s: GeminiState, doc: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(raw) = doc.get_field("candidates")? else { return }
+    if is_null_cursor(raw) { return }
+    let candidates = raw
+    while candidates.next_elem()? is .Some(candidate) {
+        let .Some(content) = candidate.get_field("content")? else { continue }
+        if is_null_cursor(content) { continue }
+        let .Some(items) = content.get_field("parts")? else { continue }
+        if is_null_cursor(items) { continue }
+        let parts = items
+        while parts.next_elem()? is .Some(part) {
+            if unsupported_part(part)?.is_some() || tool_part(part)? { s.saw_content = true }
+            else { let _ = gemini_text(mut s, part)? }
+        }
+    }
+}
+
+// Return provider failure only after accounting, so the transport snapshots the
+// latest validated usage before emitting an incomplete response.
+priv fn gemini_event(mut s: GeminiState, line: [u8], failed: bool) -> bool needs { Output } fails { std.sys.IoError, Error } {
+    try {
+        let doc = wire_object(line)?
+        let errored = failed || has_provider_error(doc)?
+        if errored && s.text_mode { fail stop_error("provider_error", "Gemini returned a streaming error") }
+        if opt_str(doc, "responseId")? is .Some(rid) && !rid.trim().is_empty() {
+            if s.id.is_empty() {
+                check_response_id(rid)?
+                s.id = move rid
+            } else if s.id != rid { fail invalid("conflicting Gemini responseId") }
+        }
+        if opt_str(doc, "modelVersion")? is .Some(mv) && !mv.trim().is_empty() {
+            if s.model.is_empty() {
+                check_model(mv, s.expected_model, s.provider_id)?
+                s.model = move mv
+                s.model_checked = true
+            } else if s.model != mv {
+                fail invalid("conflicting Gemini modelVersion")
+            }
+        }
+        if !s.text_mode && !s.created && !s.id.is_empty() && !s.model.is_empty() {
+            emit_canonical_created(s.id, s.model)?
+            s.created = true
+        }
+        let chunk_usage = parse_gemini_usage(doc)?
+        if errored {
+            failed_parts(mut s, doc) ?? return true
+            s.has_terminal = true
+            merge_gemini_usage(mut s, chunk_usage)?
+            return true
+        }
+        if doc.get_field("promptFeedback")? is .Some(pf) && !is_null_cursor(pf) {
+            if opt_str(pf, "blockReason")? is .Some(br) && !br.is_empty() {
+                if s.has_terminal { fail invalid("duplicate Gemini terminal state") }
+                s.refused = true
+                s.prompt_blocked = true
+                s.has_terminal = true
+            }
+        }
+        // Only promote usage reported on or after a terminal finishReason/blockReason chunk;
+        // pre-terminal intermediate usageMetadata must never become final billing evidence.
+        if doc.get_field("candidates")? is .Some(raw_cands) && !is_null_cursor(raw_cands) {
+            let cands = raw_cands
+            if cands.next_elem()? is .Some(cand) {
+                if cands.next_elem()?.is_some() {
+                    fail invalid("unexpected multiple Gemini candidates")
+                }
+                if opt_u64(cand, "index")? is .Some(idx) && idx != 0 {
+                    fail invalid("unexpected Gemini candidate index")
+                }
+                let terminated = s.has_terminal
+                let chunk_fr = opt_str(cand, "finishReason")?
+                if chunk_fr is .Some(fr_peek) && !fr_peek.is_empty() {
+                    if terminated { fail invalid("duplicate Gemini finishReason") }
+                }
+                if cand.get_field("content")? is .Some(content) && !is_null_cursor(content) {
+                    if opt_str(content, "role")? is .Some(role) && !role.is_empty() && role != "model" {
+                        fail invalid("unexpected Gemini content role '$role'")
+                    }
+                    if content.get_field("parts")? is .Some(raw_parts) && !is_null_cursor(raw_parts) {
+                        let parts = raw_parts
+                        while parts.next_elem()? is .Some(part) {
+                            if terminated { fail invalid("unexpected content after Gemini finishReason") }
+                            if unsupported_part(part)? is .Some(bad_part) {
+                                s.saw_content = true
+                                if s.text_mode { fail invalid("unsupported Gemini content part '$bad_part'") }
+                                if s.framing_err.is_none() {
+                                    s.framing_err = .Some("unsupported Gemini content part '$bad_part'")
+                                    clear_gemini_payload(mut s)
+                                }
+                                continue
+                            }
+                            if tool_part(part)? {
+                                s.saw_content = true
+                                if s.text_mode { fail invalid("unexpected Gemini tool call; tools are disabled") }
+                                if s.rejected_err.is_none() {
+                                    s.rejected_err = .Some("unexpected Gemini tool call; tools are disabled")
+                                    clear_gemini_payload(mut s)
+                                }
+                                continue
+                            }
+                            let (is_thought, part_text) = gemini_text(mut s, part)?
+                            if s.rejected_err.is_some() || s.oversize || s.framing_err.is_some() { continue }
+                            if move part_text is .Some(txt) && !txt.is_empty() {
+                                if is_thought {
+                                    if s.reasoning_bytes + ITEM_OVERHEAD + s.thoughts.len() + txt.len() > MAX_FRAME / 2 {
+                                        if s.text_mode { fail stop_error("output_limit", "provider trace too large") }
+                                        s.oversize = true
+                                        clear_gemini_payload(mut s)
+                                    } else {
+                                        s.thoughts.push(txt)
+                                    }
+                                } else {
+                                    if s.text_mode && !s.model_checked { fail invalid("missing Gemini modelVersion") }
+                                    if s.content.len() + txt.len() > MAX_FRAME {
+                                        if s.text_mode { fail stop_error("output_limit", "provider output too large") }
+                                        s.oversize = true
+                                        clear_gemini_payload(mut s)
+                                    } else {
+                                        s.content.push(txt)
+                                        if s.text_mode {
+                                            Output.write("{\"delta\":${std.json.encode(txt)}}\n")?
+                                        }
+                                    }
+                                }
+                            }
+                            if !s.oversize && opt_str(part, "thoughtSignature")? is .Some(sig) && !sig.is_empty() {
+                                let add = ITEM_OVERHEAD + s.thoughts.len() + sig.len()
+                                if s.reasoning_bytes + add > MAX_FRAME / 2 {
+                                    if s.text_mode { fail stop_error("output_limit", "provider trace too large") }
+                                    s.oversize = true
+                                    clear_gemini_payload(mut s)
+                                } else {
+                                    s.reasoning_bytes += add
+                                    s.reasoning.push(Artifact { summary: s.thoughts.clone(), opaque: move sig })
+                                    s.thoughts = ""
+                                }
+                            }
+                        }
+                    }
+                }
+                if move chunk_fr is .Some(fr) && !fr.is_empty() {
+                    if terminated { fail invalid("duplicate Gemini finishReason") }
+                    if fr == "MALFORMED_FUNCTION_CALL" || fr == "UNEXPECTED_TOOL_CALL" {
+                        if s.text_mode { fail invalid("unexpected Gemini tool call; tools are disabled") }
+                        if s.rejected_err.is_none() {
+                            s.rejected_err = .Some("unexpected Gemini tool call; tools are disabled")
+                            clear_gemini_payload(mut s)
+                        }
+                    } else if fr == "MAX_TOKENS" { s.truncated = true }
+                    else if is_gemini_refusal(fr) { s.refused = true }
+                    else if fr != "STOP" { fail invalid("unexpected Gemini finishReason '$fr'") }
+                    s.finish_reason = move fr
+                    s.has_terminal = true
+                }
+            }
+        }
+        if s.has_terminal { merge_gemini_usage(mut s, chunk_usage)? }
+        false
+    } catch {
+        std.json.Bad { .. } => fail stop_error("parse_error", "malformed Gemini event"),
+        _ => ?,
+    }
+}
+
+priv fn merge_gemini_usage(mut s: GeminiState, chunk_usage: PartialGeminiUsage)
+    needs { Output } fails { std.sys.IoError, Error } {
+    let prompt = merge_opt_u64(s.terminal_usage.prompt, chunk_usage.prompt)?
+    let candidates = merge_opt_u64(s.terminal_usage.candidates, chunk_usage.candidates)?
+    let thoughts = merge_opt_u64(s.terminal_usage.thoughts, chunk_usage.thoughts)?
+    let cached = merge_opt_u64(s.terminal_usage.cached, chunk_usage.cached)?
+    let total = merge_opt_u64(s.terminal_usage.total, chunk_usage.total)?
+    s.terminal_usage = PartialGeminiUsage { prompt, candidates, thoughts, cached, total }
+    if !s.model_checked { return }
+    let output = (candidates ?? 0) + (thoughts ?? 0)
+    if total is .Some(all) && all < (prompt ?? 0) + output { fail invalid("invalid provider usage") }
+    let .Some(inp) = prompt else { return }
+    if cached is .Some(n) && n > inp { fail invalid("invalid provider usage") }
+    // A thought count alone is provisional, even when truncation erased all visible text.
+    // Wait for a candidate count or a total that explicitly confirms thought-only output.
+    if candidates.is_none() && (s.saw_content || thoughts.is_none() || total != .Some(inp + output)) { return }
+    if total is .Some(all) {
+        if s.saw_thought && all == inp + (candidates ?? 0) { fail invalid("missing Gemini thought tokens") }
+        if all - inp > 1_000_000_000 { fail invalid("invalid provider usage") }
+        if thoughts.is_some() && all != inp + output { fail invalid("conflicting provider usage") }
+        output = all - inp
+    } else if s.saw_thought && thoughts.is_none() { return }
+    let details: Option<InputDetails> = if cached is .Some(n) {
+        .Some(InputDetails { cached_tokens: .Some(n) })
+    } else { .None }
+    let u = Usage { input_tokens: inp, output_tokens: output, input_tokens_details: details }
+    update_terminal_usage(mut s.usage, u, s.text_mode)?
+}
+
+priv fn gemini_finish(move s: GeminiState) needs { Output } fails { std.sys.IoError, Error } {
+    let counters = s.terminal_usage
+    if counters.candidates.is_none() && counters.prompt is .Some(inp) && counters.thoughts is .Some(n) &&
+        counters.total is .Some(total) && total != inp + n {
+        fail invalid("incomplete Gemini billing counters")
+    }
+    if s.framing_err is .Some(msg) { fail invalid(msg.clone()) }
+    if !s.model_checked { fail invalid("missing Gemini modelVersion") }
+    if s.finish_reason.is_empty() && !s.prompt_blocked {
+        fail invalid("Gemini stream ended before finishReason")
+    }
+    if s.text_mode {
+        if s.truncated { fail stop_error("output_limit", "Gemini truncated output (finishReason: MAX_TOKENS)") }
+        if s.refused { fail stop_error("refused", "model refused the request") }
+        if s.oversize { fail stop_error("output_limit", "Gemini output too large") }
+        if s.rejected_err is .Some(msg) { fail invalid(msg.clone()) }
+        if s.content.is_empty() { fail invalid("empty model answer") }
+        let .Some(u) = move s.usage else { fail invalid("missing response usage") }
+        Output.write("{\"usage\":${std.json.encode(u)}}\n")?
+        return
+    }
+    // Provider truncation and explicit refusal take precedence over local oversize and tool calls.
+    if s.truncated {
+        emit_canonical_incomplete(s.id, s.model, s.usage, "max_output_tokens")?
+        return
+    }
+    if s.refused && (s.oversize || s.rejected_err.is_some()) {
+        emit_canonical_incomplete(s.id, s.model, s.usage, "content_filter")?
+        return
+    }
+    if s.oversize {
+        emit_canonical_incomplete(s.id, s.model, s.usage, "max_output_tokens")?
+        return
+    }
+    if s.rejected_err.is_some() {
+        emit_canonical_incomplete(s.id, s.model, s.usage, "tool_calls")?
+        return
+    }
+    if !s.thoughts.is_empty() {
+        if s.reasoning_bytes + ITEM_OVERHEAD + s.thoughts.len() > MAX_FRAME / 2 {
+            emit_canonical_incomplete(s.id, s.model, s.usage, "max_output_tokens")?
+            return
+        }
+        s.reasoning.push(Artifact { summary: s.thoughts, opaque: "" })
+    }
+    emit_canonical_completed(s.id, s.model, s.content, s.reasoning, s.refused, s.usage)?
+}

@@ -1,0 +1,501 @@
+namespace euler_ai
+
+priv fn completions_request_body(info: ProviderInfo, req: WirePrompt) -> str fails { std.json.Bad } {
+    let body = "{\"model\":${std.json.encode(req.model_id)},\"stream\":true,"
+    if info.stream_options {
+        body.push("\"stream_options\":{\"include_usage\":true},")
+    }
+    if req.max_output_tokens is .Some(limit) {
+        body.push("\"max_tokens\":$limit,")
+    }
+    if info.supports_reasoning_effort {
+        let effort = if req.thinking == "xhigh" { "high" } else { req.thinking.clone() }
+        body.push("\"reasoning_effort\":${std.json.encode(effort)},")
+    }
+    body.push("\"messages\":[")
+    let first = true
+    if !req.instructions.is_empty() {
+        body.push("{\"role\":\"system\",\"content\":${std.json.encode(req.instructions)}}")
+        first = false
+    }
+    if req.coding {
+        // Combine append-only parts into one user message so strict-alternation templates
+        // (Gemma, Mistral/Devstral, Llama, DeepSeek) never reject consecutive user turns.
+        let (parts, budget) = coding_parts(req.prompt)?
+        let combined = ""
+        for part in parts {
+            if !combined.is_empty() { combined.push("\n") }
+            combined.push(part)
+        }
+        if !combined.is_empty() { combined.push("\n") }
+        combined.push(budget)
+        if !first { body.push(",") }
+        body.push("{\"role\":\"user\",\"content\":${std.json.encode(combined)}}")
+    } else {
+        if !first { body.push(",") }
+        body.push("{\"role\":\"user\",\"content\":${std.json.encode(req.prompt)}}")
+    }
+    body.push("]}")
+    body
+}
+
+@derive(Eq)
+priv struct ReasoningKey {
+    explicit: bool = false,
+    kind: str = "",
+    id: str = "",
+    index: Option<u64> = .None,
+}
+
+priv struct CompletionsState {
+    provider_id: str,
+    expected_model: str,
+    text_mode: bool,
+    id: str = "",
+    model: str = "",
+    model_checked: bool = false,
+    created: bool = false,
+    content: str = "",
+    reasoning_artifacts: Vec<Artifact> = [],
+    reasoning_keys: Vec<ReasoningKey> = [],
+    reasoning_bytes: u64 = 0,
+    refused: bool = false,
+    truncated: bool = false,
+    oversize: bool = false,
+    has_terminal: bool = false,
+    finish_reason: str = "",
+    rejected_err: Option<str> = .None,
+    framing_err: Option<str> = .None,
+    provider_err: Option<str> = .None,
+    terminal_usage: PartialUsage = PartialUsage {},
+    usage: Option<Usage> = .None,
+}
+
+priv fn clear_completions_payload(mut s: CompletionsState) {
+    s.content = ""
+    s.reasoning_artifacts = Vec.new<Artifact>()
+    s.reasoning_keys = Vec.new<ReasoningKey>()
+    s.reasoning_bytes = 0
+}
+
+priv fn reasoning_item_key(kind: str, item: std.json.Cursor) -> ReasoningKey fails { std.json.Bad } {
+    let rid = opt_str(item, "id")? ?? ""
+    let ridx = opt_u64(item, "index")?
+    ReasoningKey { explicit: !rid.is_empty() || ridx.is_some(), kind: kind.clone(), id: move rid, index: ridx }
+}
+
+priv fn anon_reasoning_key(kind: str) -> ReasoningKey {
+    ReasoningKey { explicit: false, kind: kind.clone() }
+}
+
+priv fn find_reasoning_key(keys: Vec<ReasoningKey>, key: ReasoningKey) -> Option<u64> {
+    if key.kind.is_empty() || keys.is_empty() { return .None }
+    // Anonymous items (no explicit id or index) only coalesce with the
+    // immediately preceding slot so they never reach back past intervening artifacts.
+    if !key.explicit {
+        let last = keys.len() - 1
+        if keys[last] == key { return .Some(last) }
+        return .None
+    }
+    let i = keys.len()
+    while i > 0 {
+        i -= 1
+        if keys[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn append_completions_reasoning(mut s: CompletionsState, key: ReasoningKey, text: str) fails { Error } {
+    if text.is_empty() || s.oversize || s.framing_err.is_some() || s.provider_err.is_some() { return }
+    if find_reasoning_key(s.reasoning_keys, key) is .Some(idx) {
+        if s.reasoning_bytes + text.len() > MAX_FRAME / 2 {
+            if s.text_mode { fail stop_error("output_limit", "provider trace too large") }
+            s.oversize = true
+            clear_completions_payload(mut s)
+            return
+        }
+        s.reasoning_bytes += text.len()
+        s.reasoning_artifacts[idx].summary.push(text)
+        return
+    }
+    let add = ITEM_OVERHEAD + text.len()
+    if s.reasoning_bytes + add > MAX_FRAME / 2 {
+        if s.text_mode { fail stop_error("output_limit", "provider trace too large") }
+        s.oversize = true
+        clear_completions_payload(mut s)
+        return
+    }
+    s.reasoning_bytes += add
+    s.reasoning_artifacts.push(Artifact { summary: text.clone(), opaque: "" })
+    s.reasoning_keys.push(key.clone())
+}
+
+priv fn push_completions_opaque(mut s: CompletionsState, opaque: str) fails { Error } {
+    if opaque.is_empty() || s.oversize || s.framing_err.is_some() || s.provider_err.is_some() { return }
+    let add = ITEM_OVERHEAD + opaque.len()
+    if s.reasoning_bytes + add > MAX_FRAME / 2 {
+        if s.text_mode { fail stop_error("output_limit", "provider trace too large") }
+        s.oversize = true
+        clear_completions_payload(mut s)
+        return
+    }
+    s.reasoning_bytes += add
+    s.reasoning_artifacts.push(Artifact { summary: "", opaque: opaque.clone() })
+    s.reasoning_keys.push(ReasoningKey {})
+}
+
+priv fn attach_completions_signature(mut s: CompletionsState, key: ReasoningKey, sig: str) fails { Error } {
+    if sig.is_empty() || s.oversize || s.framing_err.is_some() || s.provider_err.is_some() { return }
+    if find_reasoning_key(s.reasoning_keys, key) is .Some(idx) {
+        if s.reasoning_bytes + sig.len() > MAX_FRAME / 2 {
+            if s.text_mode { fail stop_error("output_limit", "provider trace too large") }
+            s.oversize = true
+            clear_completions_payload(mut s)
+            return
+        }
+        s.reasoning_bytes += sig.len()
+        s.reasoning_artifacts[idx].opaque = sig.clone()
+        s.reasoning_keys[idx] = ReasoningKey {}
+        return
+    }
+    push_completions_opaque(mut s, sig)?
+}
+
+priv fn push_completions_text(mut s: CompletionsState, txt: str, terminated: bool) needs { Output } fails { std.sys.IoError, Error } {
+    if txt.is_empty() { return }
+    if terminated { fail invalid("unexpected content after finish_reason") }
+    if s.rejected_err.is_some() || s.oversize || s.framing_err.is_some() || s.provider_err.is_some() { return }
+    if s.text_mode && !s.model_checked && !is_local_provider(s.provider_id) {
+        fail invalid("missing response model before streaming text")
+    }
+    if s.content.len() + txt.len() > MAX_FRAME {
+        if s.text_mode { fail stop_error("output_limit", "provider output too large") }
+        s.oversize = true
+        clear_completions_payload(mut s)
+    } else {
+        s.content.push(txt)
+        if s.text_mode {
+            Output.write("{\"delta\":${std.json.encode(txt)}}\n")?
+        }
+    }
+}
+
+@derive(Copy)
+priv struct PartialUsage {
+    input: Option<u64> = .None,
+    output: Option<u64> = .None,
+    cached: Option<u64> = .None,
+}
+
+priv fn parse_partial_usage(u: std.json.Cursor) -> PartialUsage fails { std.json.Bad, Error } {
+    if is_null_cursor(u) { return PartialUsage {} }
+    let input = opt_u64(u, "prompt_tokens")?
+    let output = opt_u64(u, "completion_tokens")?
+    if input is .Some(i) && i > 1_000_000_000 { fail invalid("invalid provider usage") }
+    if output is .Some(o) && o > 1_000_000_000 { fail invalid("invalid provider usage") }
+    let cached_detail: Option<u64> = .None
+    if u.get_field("prompt_tokens_details")? is .Some(d) && !is_null_cursor(d) {
+        cached_detail = opt_u64(d, "cached_tokens")?
+    }
+    let cached_hit = opt_u64(u, "prompt_cache_hit_tokens")?
+    let cached = merge_opt_u64(cached_detail, cached_hit)?
+    if cached is .Some(n) && n > 1_000_000_000 { fail invalid("invalid provider usage") }
+    PartialUsage { input, output, cached }
+}
+
+priv fn parse_completions_usage(obj: std.json.Cursor, provider_id: str) -> PartialUsage fails { std.json.Bad, Error } {
+    let top = PartialUsage {}
+    if obj.get_field("usage")? is .Some(u) {
+        top = parse_partial_usage(u)?
+    }
+    let nested = PartialUsage {}
+    if provider_id == "groq" {
+        if obj.get_field("x_groq")? is .Some(xg) && !is_null_cursor(xg) {
+            if xg.get_field("usage")? is .Some(u) {
+                nested = parse_partial_usage(u)?
+            }
+        }
+    }
+    let input = merge_opt_u64(top.input, nested.input)?
+    let output = merge_opt_u64(top.output, nested.output)?
+    let cached = merge_opt_u64(top.cached, nested.cached)?
+    if input is .Some(inp) && cached is .Some(n) && n > inp {
+        fail invalid("invalid provider usage")
+    }
+    PartialUsage { input, output, cached }
+}
+
+priv fn completions_event(mut s: CompletionsState, line: [u8], failed: bool) needs { Output } fails { std.sys.IoError, Error } {
+    try {
+        let doc = wire_object(line)?
+        if failed || has_provider_error(doc)? {
+            if s.text_mode { fail stop_error("provider_error", "provider returned a streaming error") }
+            s.has_terminal = true
+            // Keep parsing terminal counters, but never accept this stream's answer.
+            s.provider_err = .Some("provider returned a streaming error")
+            clear_completions_payload(mut s)
+        }
+        if opt_str(doc, "id")? is .Some(cid) && !cid.trim().is_empty() {
+            if s.id.is_empty() {
+                check_response_id(cid)?
+                s.id = move cid
+            } else if s.id != cid { fail invalid("conflicting provider response ID") }
+        }
+        if opt_str(doc, "model")? is .Some(cm) && !cm.trim().is_empty() {
+            if s.model.is_empty() {
+                check_model(cm, s.expected_model, s.provider_id)?
+                s.model = move cm
+                s.model_checked = true
+            } else if s.model != cm {
+                fail invalid("conflicting provider response model")
+            }
+        }
+        if !s.text_mode && !s.created && !s.id.is_empty() && !s.model.is_empty() {
+            emit_canonical_created(s.id, s.model)?
+            s.created = true
+        }
+        // Only promote usage reported on or after a terminal finish_reason chunk;
+        // pre-terminal intermediate usage must never become final billing evidence.
+        let chunk_usage = parse_completions_usage(doc, s.provider_id)?
+        if doc.get_field("choices")? is .Some(raw_choices) && !is_null_cursor(raw_choices) {
+            let choices = raw_choices
+            if choices.next_elem()? is .Some(choice) {
+                if choices.next_elem()?.is_some() {
+                    fail invalid("unexpected multiple choices in response")
+                }
+                if opt_u64(choice, "index")? is .Some(idx) && idx != 0 {
+                    fail invalid("unexpected choice index in response")
+                }
+                let terminated = !s.finish_reason.is_empty()
+                if choice.get_field("error")? is .Some(cerr) && !is_null_cursor(cerr) {
+                    if s.text_mode {
+                        fail stop_error("provider_error", "provider returned a streaming choice error")
+                    }
+                    if s.provider_err.is_none() {
+                        s.provider_err = .Some("provider returned a streaming choice error")
+                        clear_completions_payload(mut s)
+                    }
+                }
+                let chunk_fr = opt_str(choice, "finish_reason")?
+                if chunk_fr == .Some("error") {
+                    if s.text_mode { fail stop_error("provider_error", "provider returned a streaming error") }
+                    s.provider_err = .Some("provider returned a streaming error")
+                    clear_completions_payload(mut s)
+                }
+                if s.provider_err.is_some() {
+                    // Error frames can arrive after finish_reason, with the only valid counters.
+                    s.has_terminal = true
+                    merge_completions_usage(mut s, chunk_usage)?
+                    return
+                }
+                if terminated && chunk_fr is .Some(fr) && !fr.is_empty() {
+                    fail invalid("duplicate finish_reason in response")
+                }
+                if has_non_empty_field(choice, "message")? {
+                    if terminated || s.text_mode {
+                        fail invalid("unexpected choice.message in streaming chat completions response")
+                    }
+                    if s.framing_err.is_none() {
+                        s.framing_err = .Some("unexpected choice.message in streaming chat completions response")
+                        clear_completions_payload(mut s)
+                    }
+                }
+                if choice.get_field("delta")? is .Some(delta) && !is_null_cursor(delta) {
+                    if opt_str(delta, "role")? is .Some(role) && !role.is_empty() && role != "assistant" {
+                        fail invalid("unexpected response role '$role'")
+                    }
+                    if has_non_empty_field(delta, "tool_calls")? || has_non_empty_field(delta, "function_call")? {
+                        if terminated { fail invalid("unexpected content after finish_reason") }
+                        if s.text_mode { fail invalid("unexpected tool call; tools are disabled") }
+                        if s.rejected_err.is_none() {
+                            s.rejected_err = .Some("unexpected tool call; tools are disabled")
+                            clear_completions_payload(mut s)
+                        }
+                    }
+                    if opt_str(delta, "refusal")? is .Some(ref_txt) && !ref_txt.is_empty() {
+                        if terminated { fail invalid("unexpected content after finish_reason") }
+                        s.refused = true
+                    }
+                    let plain_reasoning = ""
+                    if opt_str(delta, "reasoning_content")? is .Some(rc) && !rc.is_empty() {
+                        if terminated { fail invalid("unexpected content after finish_reason") }
+                        plain_reasoning = rc.clone()
+                    } else if opt_str(delta, "reasoning")? is .Some(r) && !r.is_empty() {
+                        if terminated { fail invalid("unexpected content after finish_reason") }
+                        plain_reasoning = r.clone()
+                    }
+                    // Process structured reasoning_details in provider order first so signatures
+                    // stay paired with their text (respecting id/index boundaries) and plain echoes deduplicate cleanly.
+                    let plain_covered = false
+                    let details_text = ""
+                    let details_summary_text = ""
+                    let details_body_text = ""
+                    if delta.get_field("reasoning_details")? is .Some(raw_rd) && !is_null_cursor(raw_rd) {
+                        let rd = raw_rd
+                        while rd.next_elem()? is .Some(item) {
+                            if terminated { fail invalid("unexpected content after finish_reason") }
+                            if s.rejected_err.is_some() { continue }
+                            let rtype = opt_str(item, "type")? ?? ""
+                            if rtype == "reasoning.encrypted" {
+                                if opt_str(item, "data")? is .Some(enc) && !enc.is_empty() {
+                                    push_completions_opaque(mut s, enc)?
+                                }
+                            } else if rtype == "reasoning.summary" {
+                                let sum = opt_str(item, "summary")? ?? (opt_str(item, "text")? ?? "")
+                                if !sum.is_empty() {
+                                    let key = reasoning_item_key("summary", item)?
+                                    append_completions_reasoning(mut s, key, sum)?
+                                    if sum == plain_reasoning { plain_covered = true }
+                                    if details_text.len() + sum.len() <= MAX_FRAME / 2 { details_text.push(sum) }
+                                    if details_summary_text.len() + sum.len() <= MAX_FRAME / 2 { details_summary_text.push(sum) }
+                                }
+                            } else if rtype == "reasoning.text" {
+                                let key = reasoning_item_key("text", item)?
+                                if opt_str(item, "text")? is .Some(txt) && !txt.is_empty() {
+                                    append_completions_reasoning(mut s, key, txt)?
+                                    if txt == plain_reasoning { plain_covered = true }
+                                    if details_text.len() + txt.len() <= MAX_FRAME / 2 { details_text.push(txt) }
+                                    if details_body_text.len() + txt.len() <= MAX_FRAME / 2 { details_body_text.push(txt) }
+                                }
+                                if opt_str(item, "signature")? is .Some(sig) && !sig.is_empty() {
+                                    attach_completions_signature(mut s, key, sig)?
+                                }
+                            }
+                        }
+                    }
+                    if !plain_reasoning.is_empty() && !plain_covered &&
+                        plain_reasoning != details_text &&
+                        plain_reasoning != details_body_text &&
+                        plain_reasoning != details_summary_text &&
+                        s.rejected_err.is_none() {
+                        append_completions_reasoning(mut s, anon_reasoning_key("plain"), plain_reasoning)?
+                    }
+                    if delta.get_field("content")? is .Some(raw_c) && !is_null_cursor(raw_c) {
+                        let cval = raw_c
+                        let raw_bytes = cval.raw()?
+                        if raw_bytes.len() > 0 && raw_bytes[0] == '"' {
+                            let txt = cval.as_str()?
+                            push_completions_text(mut s, txt, terminated)?
+                        } else if s.provider_id == "mistral" && raw_bytes.len() > 0 && raw_bytes[0] == '[' {
+                            while cval.next_elem()? is .Some(part) {
+                                if terminated { fail invalid("unexpected content after finish_reason") }
+                                let ptype = part.field("type")?.as_str()?
+                                if ptype == "text" {
+                                    if opt_str(part, "text")? is .Some(txt) && !txt.is_empty() {
+                                        push_completions_text(mut s, txt, terminated)?
+                                    }
+                                } else if ptype == "thinking" {
+                                    if s.rejected_err.is_none() {
+                                        if part.get_field("thinking")? is .Some(raw_th) && !is_null_cursor(raw_th) {
+                                            let th_arr = raw_th
+                                            let th_bytes = th_arr.raw()?
+                                            if th_bytes.len() > 0 && th_bytes[0] == '[' {
+                                                while th_arr.next_elem()? is .Some(tp) {
+                                                    if opt_str(tp, "type")? == .Some("text") {
+                                                        if opt_str(tp, "text")? is .Some(tt) && !tt.is_empty() {
+                                                            append_completions_reasoning(mut s, anon_reasoning_key("mistral_thinking"), tt)?
+                                                        }
+                                                    }
+                                                }
+                                            } else if th_bytes.len() > 0 && th_bytes[0] == '"' {
+                                                let tt = th_arr.as_str()?
+                                                append_completions_reasoning(mut s, anon_reasoning_key("mistral_thinking"), tt)?
+                                            }
+                                        } else if opt_str(part, "text")? is .Some(tt) && !tt.is_empty() {
+                                            append_completions_reasoning(mut s, anon_reasoning_key("mistral_thinking"), tt)?
+                                        }
+                                    }
+                                } else {
+                                    if s.text_mode { fail invalid("unsupported Mistral content chunk '$ptype'") }
+                                    if s.framing_err.is_none() {
+                                        s.framing_err = .Some("unsupported Mistral content chunk '$ptype'")
+                                        clear_completions_payload(mut s)
+                                    }
+                                }
+                            }
+                        } else {
+                            fail invalid("unexpected chat completions delta.content")
+                        }
+                    }
+                }
+                if move chunk_fr is .Some(fr) && !fr.is_empty() {
+                    if terminated { fail invalid("duplicate finish_reason in response") }
+                    if fr == "tool_calls" || fr == "function_call" {
+                        if s.text_mode { fail invalid("unexpected tool call; tools are disabled") }
+                        if s.rejected_err.is_none() {
+                            s.rejected_err = .Some("unexpected tool call; tools are disabled")
+                            clear_completions_payload(mut s)
+                        }
+
+                    } else if fr == "length" || (s.provider_id == "mistral" && fr == "model_length") { s.truncated = true }
+                    else if fr == "content_filter" { s.refused = true }
+                    else if fr != "stop" { fail invalid("unexpected chat completions finish_reason '$fr'") }
+                    s.finish_reason = move fr
+                    s.has_terminal = true
+                }
+            }
+        }
+        if s.has_terminal { merge_completions_usage(mut s, chunk_usage)? }
+    } catch {
+        std.json.Bad { .. } => fail stop_error("parse_error", "malformed chat completions event"),
+        _ => ?,
+    }
+}
+
+priv fn merge_completions_usage(mut s: CompletionsState, chunk_usage: PartialUsage)
+    needs { Output } fails { std.sys.IoError, Error } {
+    let input = merge_opt_u64(s.terminal_usage.input, chunk_usage.input)?
+    let output = merge_opt_u64(s.terminal_usage.output, chunk_usage.output)?
+    let cached = merge_opt_u64(s.terminal_usage.cached, chunk_usage.cached)?
+    if input is .Some(inp) && cached is .Some(n) && n > inp {
+        fail invalid("invalid provider usage")
+    }
+    s.terminal_usage = PartialUsage { input, output, cached }
+    if !s.model_checked && !is_local_provider(s.provider_id) { return }
+    if input is .Some(inp) && output is .Some(out) {
+        let details: Option<InputDetails> = if cached is .Some(n) {
+            .Some(InputDetails { cached_tokens: .Some(n) })
+        } else { .None }
+        let u = Usage { input_tokens: inp, output_tokens: out, input_tokens_details: details }
+        update_terminal_usage(mut s.usage, u, s.text_mode)?
+    }
+}
+
+priv fn completions_finish(move s: CompletionsState) needs { Output } fails { std.sys.IoError, Error } {
+    if s.provider_err is .Some(msg) { fail stop_error("provider_error", msg.clone()) }
+    if s.framing_err is .Some(msg) { fail invalid(msg.clone()) }
+    if !s.model_checked && !is_local_provider(s.provider_id) {
+        fail invalid("missing response model")
+    }
+    if s.finish_reason.is_empty() {
+        fail invalid("chat completions stream ended before finish_reason")
+    }
+    if s.text_mode {
+        if s.truncated { fail stop_error("output_limit", "provider truncated output before completion") }
+        if s.refused { fail stop_error("refused", "model refused the request") }
+        if s.oversize { fail stop_error("output_limit", "provider output too large") }
+        if s.rejected_err is .Some(msg) { fail invalid(msg.clone()) }
+        if s.content.is_empty() { fail invalid("empty model answer") }
+        let .Some(u) = move s.usage else { fail invalid("missing response usage") }
+        Output.write("{\"usage\":${std.json.encode(u)}}\n")?
+        return
+    }
+    // Provider truncation and explicit refusal take precedence over local oversize and tool calls.
+    if s.truncated {
+        emit_canonical_incomplete(s.id, s.model, s.usage, "max_output_tokens")?
+        return
+    }
+    if s.refused && (s.oversize || s.rejected_err.is_some()) {
+        emit_canonical_incomplete(s.id, s.model, s.usage, "content_filter")?
+        return
+    }
+    if s.oversize {
+        emit_canonical_incomplete(s.id, s.model, s.usage, "max_output_tokens")?
+        return
+    }
+    if s.rejected_err.is_some() {
+        emit_canonical_incomplete(s.id, s.model, s.usage, "tool_calls")?
+        return
+    }
+    emit_canonical_completed(s.id, s.model, s.content, s.reasoning_artifacts, s.refused, s.usage)?
+}

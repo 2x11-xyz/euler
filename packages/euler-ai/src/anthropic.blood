@@ -1,0 +1,457 @@
+namespace euler_ai
+
+priv fn anthropic_thinking_budget(thinking: str) -> u64 {
+    match thinking {
+        "none" => 0,
+        "low" => 1024,
+        "medium" => 4096,
+        "high" => 8192,
+        "xhigh" => 12288,
+        _ => 4096,
+    }
+}
+
+priv fn anthropic_request_body(req: WirePrompt) -> str fails { std.json.Bad, Error } {
+    let budget = anthropic_thinking_budget(req.thinking)
+    let max_tokens: u64 = match req.max_output_tokens {
+        .Some(limit) => {
+            if budget > 0 && limit <= budget {
+                fail invalid("Anthropic thinking '${req.thinking}' requires max_output_tokens > $budget (got $limit); raise max_output_tokens or lower thinking")
+            }
+            limit
+        },
+        .None => if budget > 0 { budget + 8192 } else { 16384 },
+    }
+    let body = "{\"model\":${std.json.encode(req.model_id)},\"max_tokens\":$max_tokens,\"stream\":true,"
+    if budget > 0 {
+        body.push("\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":$budget},")
+    }
+    if !req.instructions.is_empty() {
+        body.push("\"system\":[{\"type\":\"text\",\"text\":${std.json.encode(req.instructions)},\"cache_control\":{\"type\":\"ephemeral\"}}],")
+    }
+    body.push("\"messages\":[{\"role\":\"user\",\"content\":")
+    if req.coding {
+        let (parts, budget_msg) = coding_parts(req.prompt)?
+        body.push("[")
+        for i in 0..parts.len() {
+            if i != 0 { body.push(",") }
+            body.push("{\"type\":\"text\",\"text\":${std.json.encode(parts[i])}")
+            if i + 1 == parts.len() {
+                body.push(",\"cache_control\":{\"type\":\"ephemeral\"}")
+            }
+            body.push("}")
+        }
+        body.push(",{\"type\":\"text\",\"text\":${std.json.encode(budget_msg)}}]")
+    } else {
+        body.push(std.json.encode(req.prompt))
+    }
+    body.push("}]}")
+    body
+}
+
+@derive(Copy)
+priv struct PartialAnthropicUsage {
+    base_input: Option<u64> = .None,
+    cache_read: Option<u64> = .None,
+    cache_create: Option<u64> = .None,
+    output: Option<u64> = .None,
+}
+
+priv struct AnthropicState {
+    provider_id: str,
+    expected_model: str,
+    text_mode: bool,
+    id: str = "",
+    model: str = "",
+    model_checked: bool = false,
+    started: bool = false,
+    created: bool = false,
+    content: str = "",
+    active_block: str = "",
+    active_index: Option<u64> = .None,
+    next_block_index: u64 = 0,
+    cur_thinking: str = "",
+    cur_signature: str = "",
+    reasoning: Vec<Artifact> = [],
+    reasoning_bytes: u64 = 0,
+    stop_reason: str = "",
+    stopped: bool = false,
+    oversize: bool = false,
+    rejected_err: Option<str> = .None,
+    framing_err: Option<str> = .None,
+    terminal_usage: PartialAnthropicUsage = PartialAnthropicUsage {},
+    final_usage: Option<Usage> = .None,
+}
+
+priv fn clear_anthropic_payload(mut s: AnthropicState) {
+    s.content = ""
+    s.cur_thinking = ""
+    s.cur_signature = ""
+    s.reasoning = Vec.new<Artifact>()
+    s.reasoning_bytes = 0
+}
+
+priv fn anthropic_event(mut s: AnthropicState, line: [u8]) needs { Output } fails { std.sys.IoError, Error } {
+    if s.stopped { fail invalid("unexpected data after message_stop") }
+    try {
+        let doc = wire_object(line)?
+        if has_provider_error(doc)? {
+            fail stop_error("provider_error", "Anthropic returned a streaming error")
+        }
+        let kind = doc.field("type")?.as_str()?
+        if kind == "ping" { return }
+        if kind == "message_start" {
+            if s.started || s.created || !s.id.is_empty() || !s.model.is_empty() {
+                fail invalid("duplicate Anthropic message_start")
+            }
+            let msg = doc.field("message")?
+            if opt_str(msg, "role")? is .Some(role) && !role.is_empty() && role != "assistant" {
+                fail invalid("unexpected Anthropic message role '$role'")
+            }
+            if has_non_empty_field(msg, "content")? {
+                if s.text_mode { fail invalid("unexpected Anthropic initial message content") }
+                if s.framing_err.is_none() {
+                    s.framing_err = .Some("unexpected Anthropic initial message content")
+                    clear_anthropic_payload(mut s)
+                }
+            }
+            if opt_str(msg, "stop_reason")? is .Some(sr) && !sr.is_empty() {
+                if s.text_mode { fail invalid("unexpected Anthropic initial stop_reason '$sr'") }
+                if s.framing_err.is_none() {
+                    s.framing_err = .Some("unexpected Anthropic initial stop_reason '$sr'")
+                    clear_anthropic_payload(mut s)
+                }
+            }
+            if opt_str(msg, "id")? is .Some(mid) && !mid.trim().is_empty() {
+                check_response_id(mid)?
+                s.id = move mid
+            }
+            if opt_str(msg, "model")? is .Some(mm) && !mm.trim().is_empty() {
+                check_model(mm, s.expected_model, s.provider_id)?
+                s.model = move mm
+                s.model_checked = true
+            } else {
+                fail invalid("missing Anthropic response model")
+            }
+            if msg.get_field("usage")? is .Some(u) && !is_null_cursor(u) {
+                if opt_u64(u, "input_tokens")? is .Some(inp) {
+                    if inp > 1_000_000_000 { fail invalid("invalid provider usage") }
+                    s.terminal_usage.base_input = .Some(inp)
+                }
+                if opt_u64(u, "cache_read_input_tokens")? is .Some(cr) {
+                    if cr > 1_000_000_000 { fail invalid("invalid provider usage") }
+                    s.terminal_usage.cache_read = .Some(cr)
+                }
+                if opt_u64(u, "cache_creation_input_tokens")? is .Some(cc) {
+                    if cc > 1_000_000_000 { fail invalid("invalid provider usage") }
+                    s.terminal_usage.cache_create = .Some(cc)
+                }
+                // Do NOT record output_tokens in message_start: Anthropic emits a placeholder
+                // 0/1 output_tokens before generation; real cumulative output_tokens arrive in message_delta.
+            }
+            s.started = true
+            if !s.text_mode && !s.created && !s.id.is_empty() && !s.model.is_empty() {
+                emit_canonical_created(s.id, s.model)?
+                s.created = true
+            }
+            return
+        }
+        if !s.started { fail invalid("Anthropic event before message_start") }
+        if kind == "content_block_start" {
+            if !s.stop_reason.is_empty() { fail invalid("unexpected content after message_delta") }
+            if !s.active_block.is_empty() { fail invalid("overlapping Anthropic content block") }
+            let idx = doc.field("index")?.as_u64()?
+            if idx != s.next_block_index { fail invalid("unexpected Anthropic content block index") }
+            let block = doc.field("content_block")?
+            let btype = block.field("type")?.as_str()?
+            if btype == "tool_use" || btype == "server_tool_use" {
+                if s.text_mode { fail invalid("unexpected Anthropic tool_use block; tools are disabled") }
+                if s.rejected_err.is_none() {
+                    s.rejected_err = .Some("unexpected Anthropic tool_use block; tools are disabled")
+                    clear_anthropic_payload(mut s)
+                }
+                s.active_block = btype.clone()
+                s.active_index = .Some(idx)
+                s.cur_thinking = ""
+                s.cur_signature = ""
+                return
+            }
+            if btype != "text" && btype != "thinking" && btype != "redacted_thinking" {
+                if s.text_mode { fail invalid("unsupported Anthropic content block '$btype'") }
+                if s.framing_err.is_none() {
+                    s.framing_err = .Some("unsupported Anthropic content block '$btype'")
+                    clear_anthropic_payload(mut s)
+                }
+                s.active_block = btype.clone()
+                s.active_index = .Some(idx)
+                s.cur_thinking = ""
+                s.cur_signature = ""
+                return
+            }
+            s.active_block = btype.clone()
+            s.active_index = .Some(idx)
+            s.cur_thinking = ""
+            s.cur_signature = ""
+            if s.rejected_err.is_some() || s.oversize || s.framing_err.is_some() { return }
+            if btype == "text" {
+                if opt_str(block, "text")? is .Some(txt) && !txt.is_empty() {
+                    if s.text_mode && !s.model_checked { fail invalid("missing Anthropic response model") }
+                    if s.content.len() + txt.len() > MAX_FRAME {
+                        if s.text_mode { fail stop_error("output_limit", "provider output too large") }
+                        s.oversize = true
+                        clear_anthropic_payload(mut s)
+                    } else {
+                        s.content.push(txt)
+                        if s.text_mode {
+                            Output.write("{\"delta\":${std.json.encode(txt)}}\n")?
+                        }
+                    }
+                }
+            } else if btype == "thinking" {
+                if opt_str(block, "thinking")? is .Some(th) && !th.is_empty() {
+                    if s.reasoning_bytes + ITEM_OVERHEAD + s.cur_thinking.len() + s.cur_signature.len() + th.len() > MAX_FRAME / 2 {
+                        if s.text_mode { fail stop_error("output_limit", "provider trace too large") }
+                        s.oversize = true
+                        clear_anthropic_payload(mut s)
+                    } else {
+                        s.cur_thinking.push(th)
+                    }
+                }
+                if !s.oversize && opt_str(block, "signature")? is .Some(sig) && !sig.is_empty() {
+                    if s.reasoning_bytes + ITEM_OVERHEAD + s.cur_thinking.len() + s.cur_signature.len() + sig.len() > MAX_FRAME / 2 {
+                        if s.text_mode { fail stop_error("output_limit", "provider trace too large") }
+                        s.oversize = true
+                        clear_anthropic_payload(mut s)
+                    } else {
+                        s.cur_signature.push(sig)
+                    }
+                }
+            } else if btype == "redacted_thinking" && opt_str(block, "data")? is .Some(data) && !data.is_empty() {
+                if s.reasoning_bytes + ITEM_OVERHEAD + s.cur_signature.len() + data.len() > MAX_FRAME / 2 {
+                    if s.text_mode { fail stop_error("output_limit", "provider trace too large") }
+                    s.oversize = true
+                    clear_anthropic_payload(mut s)
+                } else {
+                    s.cur_signature.push(data)
+                }
+            }
+            return
+        }
+        if kind == "content_block_delta" {
+            if !s.stop_reason.is_empty() { fail invalid("unexpected content after message_delta") }
+            let idx = doc.field("index")?.as_u64()?
+            if s.active_index != .Some(idx) || s.active_block.is_empty() {
+                fail invalid("Anthropic delta outside active content block")
+            }
+            let delta = doc.field("delta")?
+            let dtype = delta.field("type")?.as_str()?
+            if s.active_block != "text" && s.active_block != "thinking" && s.active_block != "redacted_thinking" &&
+                s.active_block != "tool_use" && s.active_block != "server_tool_use" {
+                return
+            }
+            if dtype == "input_json_delta" {
+                if s.text_mode { fail invalid("unexpected Anthropic tool input delta; tools are disabled") }
+                if s.active_block != "tool_use" && s.active_block != "server_tool_use" {
+                    fail invalid("Anthropic input_json_delta outside tool block")
+                }
+                if s.rejected_err.is_none() {
+                    s.rejected_err = .Some("unexpected Anthropic tool input delta; tools are disabled")
+                    clear_anthropic_payload(mut s)
+                }
+                return
+            }
+            if dtype == "text_delta" {
+                if s.active_block != "text" { fail invalid("Anthropic text_delta in non-text block") }
+                let .Some(txt) = opt_str(delta, "text")? else {
+                    if s.text_mode { fail invalid("missing text in Anthropic text_delta") }
+                    if s.framing_err.is_none() {
+                        s.framing_err = .Some("missing text in Anthropic text_delta")
+                        clear_anthropic_payload(mut s)
+                    }
+                    return
+                }
+                if s.rejected_err.is_none() && !s.oversize && s.framing_err.is_none() && !txt.is_empty() {
+                    if s.text_mode && !s.model_checked { fail invalid("missing Anthropic response model") }
+                    if s.content.len() + txt.len() > MAX_FRAME {
+                        if s.text_mode { fail stop_error("output_limit", "provider output too large") }
+                        s.oversize = true
+                        clear_anthropic_payload(mut s)
+                    } else {
+                        s.content.push(txt)
+                        if s.text_mode {
+                            Output.write("{\"delta\":${std.json.encode(txt)}}\n")?
+                        }
+                    }
+                }
+            } else if dtype == "thinking_delta" {
+                if s.active_block != "thinking" { fail invalid("Anthropic thinking_delta in non-thinking block") }
+                let .Some(th) = opt_str(delta, "thinking")? else {
+                    if s.text_mode { fail invalid("missing thinking in Anthropic thinking_delta") }
+                    if s.framing_err.is_none() {
+                        s.framing_err = .Some("missing thinking in Anthropic thinking_delta")
+                        clear_anthropic_payload(mut s)
+                    }
+                    return
+                }
+                if s.rejected_err.is_none() && !s.oversize && s.framing_err.is_none() && !th.is_empty() {
+                    if s.reasoning_bytes + ITEM_OVERHEAD + s.cur_thinking.len() + s.cur_signature.len() + th.len() > MAX_FRAME / 2 {
+                        if s.text_mode { fail stop_error("output_limit", "provider trace too large") }
+                        s.oversize = true
+                        clear_anthropic_payload(mut s)
+                    } else {
+                        s.cur_thinking.push(th)
+                    }
+                }
+            } else if dtype == "signature_delta" {
+                if s.active_block != "thinking" { fail invalid("Anthropic signature_delta in non-thinking block") }
+                let .Some(sig) = opt_str(delta, "signature")? else {
+                    if s.text_mode { fail invalid("missing signature in Anthropic signature_delta") }
+                    if s.framing_err.is_none() {
+                        s.framing_err = .Some("missing signature in Anthropic signature_delta")
+                        clear_anthropic_payload(mut s)
+                    }
+                    return
+                }
+                if s.rejected_err.is_none() && !s.oversize && s.framing_err.is_none() && !sig.is_empty() {
+                    if s.reasoning_bytes + ITEM_OVERHEAD + s.cur_thinking.len() + s.cur_signature.len() + sig.len() > MAX_FRAME / 2 {
+                        if s.text_mode { fail stop_error("output_limit", "provider trace too large") }
+                        s.oversize = true
+                        clear_anthropic_payload(mut s)
+                    } else {
+                        s.cur_signature.push(sig)
+                    }
+                }
+            } else {
+                if s.text_mode { fail invalid("unsupported Anthropic delta '$dtype'") }
+                if s.framing_err.is_none() {
+                    s.framing_err = .Some("unsupported Anthropic delta '$dtype'")
+                    clear_anthropic_payload(mut s)
+                }
+            }
+            return
+        }
+        if kind == "content_block_stop" {
+            if !s.stop_reason.is_empty() { fail invalid("unexpected content after message_delta") }
+            let idx = doc.field("index")?.as_u64()?
+            if s.active_index != .Some(idx) || s.active_block.is_empty() {
+                fail invalid("Anthropic content_block_stop without matching start")
+            }
+            if s.rejected_err.is_none() && !s.oversize && s.framing_err.is_none() && (!s.cur_thinking.is_empty() || !s.cur_signature.is_empty()) {
+                let add = ITEM_OVERHEAD + s.cur_thinking.len() + s.cur_signature.len()
+                if s.reasoning_bytes + add > MAX_FRAME / 2 {
+                    if s.text_mode { fail stop_error("output_limit", "provider trace too large") }
+                    s.oversize = true
+                    clear_anthropic_payload(mut s)
+                } else {
+                    s.reasoning_bytes += add
+                    s.reasoning.push(Artifact { summary: s.cur_thinking.clone(), opaque: s.cur_signature.clone() })
+                }
+            }
+            s.active_block = ""
+            s.active_index = .None
+            s.next_block_index += 1
+            s.cur_thinking = ""
+            s.cur_signature = ""
+            return
+        }
+        if kind == "message_delta" {
+            if !s.active_block.is_empty() { fail invalid("Anthropic message_delta with unclosed content block") }
+            if doc.get_field("delta")? is .Some(d) && !is_null_cursor(d) {
+                if opt_str(d, "stop_reason")? is .Some(sr) && !sr.is_empty() {
+                    if !s.stop_reason.is_empty() { fail invalid("duplicate Anthropic stop_reason") }
+                    s.stop_reason = move sr
+                }
+            }
+            // Only record terminal or post-terminal usage; check counter consistency
+            // order-independently across message_start and message_delta events before projecting.
+            if !s.stop_reason.is_empty() {
+                if doc.get_field("usage")? is .Some(u) && !is_null_cursor(u) {
+                    let out = opt_u64(u, "output_tokens")?
+                    let inp = opt_u64(u, "input_tokens")?
+                    let cr = opt_u64(u, "cache_read_input_tokens")?
+                    let cc = opt_u64(u, "cache_creation_input_tokens")?
+                    if inp is .Some(v) && v > 1_000_000_000 { fail invalid("invalid provider usage") }
+                    if cr is .Some(v) && v > 1_000_000_000 { fail invalid("invalid provider usage") }
+                    if cc is .Some(v) && v > 1_000_000_000 { fail invalid("invalid provider usage") }
+                    if out is .Some(v) && v > 1_000_000_000 { fail invalid("invalid provider usage") }
+                    let next_inp = merge_opt_u64(s.terminal_usage.base_input, inp)?
+                    let next_cr = merge_opt_u64(s.terminal_usage.cache_read, cr)?
+                    let next_cc = merge_opt_u64(s.terminal_usage.cache_create, cc)?
+                    let next_out = merge_opt_u64(s.terminal_usage.output, out)?
+                    s.terminal_usage = PartialAnthropicUsage {
+                        base_input: next_inp,
+                        cache_read: next_cr,
+                        cache_create: next_cc,
+                        output: next_out,
+                    }
+                    if next_inp is .Some(base) && next_out is .Some(o) {
+                        let read = next_cr ?? 0
+                        let create = next_cc ?? 0
+                        let total_input = base + read + create
+                        let details: Option<InputDetails> = if read > 0 {
+                            .Some(InputDetails { cached_tokens: .Some(read) })
+                        } else { .None }
+                        let au = Usage { input_tokens: total_input, output_tokens: o, input_tokens_details: details }
+                        update_terminal_usage(mut s.final_usage, au, s.text_mode)?
+                    }
+                }
+            }
+            return
+        }
+        if kind == "message_stop" {
+            if !s.active_block.is_empty() { fail invalid("Anthropic message_stop with unclosed content block") }
+            s.stopped = true
+            return
+        }
+    } catch {
+        std.json.Bad { .. } => fail stop_error("parse_error", "malformed Anthropic event"),
+        _ => ?,
+    }
+}
+
+priv fn anthropic_finish(move s: AnthropicState) needs { Output } fails { std.sys.IoError, Error } {
+    if s.framing_err is .Some(msg) { fail invalid(msg.clone()) }
+    if !s.started || !s.stopped { fail invalid("Anthropic stream ended before message_stop") }
+    if !s.active_block.is_empty() { fail invalid("Anthropic stream ended with unclosed content block") }
+    if !s.model_checked { fail invalid("missing Anthropic response model") }
+    // Validate terminal stop_reason BEFORE classifying tool rejections so incomplete/corrupted
+    // streams (missing message_delta or unknown stop_reason) never settle.
+    let truncated = s.stop_reason == "max_tokens" || s.stop_reason == "model_context_window_exceeded"
+    let refused = s.stop_reason == "refusal"
+    let tool_stop = s.stop_reason == "tool_use"
+    if !truncated && !refused && !tool_stop && s.stop_reason != "end_turn" && s.stop_reason != "stop_sequence" {
+        fail invalid("unexpected Anthropic stop_reason '${s.stop_reason}'")
+    }
+    let usage = s.final_usage
+    if s.text_mode {
+        if truncated { fail stop_error("output_limit", "Anthropic truncated output (stop_reason: max_tokens)") }
+        if refused { fail stop_error("refused", "model refused the request") }
+        if s.oversize { fail stop_error("output_limit", "Anthropic output too large") }
+        if s.rejected_err.is_some() || tool_stop {
+            let msg = s.rejected_err ?? "unexpected Anthropic tool_use; tools are disabled"
+            fail invalid(msg)
+        }
+        if s.content.is_empty() { fail invalid("empty model answer") }
+        let .Some(u) = move usage else { fail invalid("missing response usage") }
+        Output.write("{\"usage\":${std.json.encode(u)}}\n")?
+        return
+    }
+    // Provider truncation and explicit refusal take precedence over local oversize and tool calls.
+    if truncated {
+        emit_canonical_incomplete(s.id, s.model, usage, "max_output_tokens")?
+        return
+    }
+    if refused && (s.oversize || s.rejected_err.is_some() || tool_stop) {
+        emit_canonical_incomplete(s.id, s.model, usage, "content_filter")?
+        return
+    }
+    if s.oversize {
+        emit_canonical_incomplete(s.id, s.model, usage, "max_output_tokens")?
+        return
+    }
+    if s.rejected_err.is_some() || tool_stop {
+        emit_canonical_incomplete(s.id, s.model, usage, "tool_calls")?
+        return
+    }
+    emit_canonical_completed(s.id, s.model, s.content, s.reasoning, refused, usage)?
+}
