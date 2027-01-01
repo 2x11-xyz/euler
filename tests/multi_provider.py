@@ -2045,6 +2045,10 @@ def test_error_frame_billing(code_sys):
             payload = prefix + sse(dict(**head, error={}, candidates=[thought], usageMetadata=counts))
             result = _worker(srv, code_sys, model, GEMINI, expected=49)
             assert 'usage' not in result.stdout and 'not an answer' not in result.stdout
+            empty = dict(content=dict(parts=[dict(text=''), dict(thought=True, text=''), dict(thoughtSignature='sig')]))
+            payload = prefix + sse(dict(**head, error={}, candidates=[empty],
+                                        usageMetadata=dict(promptTokenCount=20, thoughtsTokenCount=7, totalTokenCount=27)))
+            _assert_stream_error(_worker(srv, code_sys, model, GEMINI, expected=49), _usage(20, 7))
             for prior in (b'', start):
                 usage = dict(thoughtsTokenCount=7)
                 if not prior:

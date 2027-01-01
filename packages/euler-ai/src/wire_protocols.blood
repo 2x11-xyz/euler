@@ -1289,6 +1289,27 @@ priv fn parse_gemini_usage(doc: std.json.Cursor) -> PartialGeminiUsage fails { s
     PartialGeminiUsage { prompt, candidates, thoughts, cached, total }
 }
 
+// Normal and failed frames must agree on which output counters are required.
+priv fn unsupported_part(part: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    for key in ["functionResponse", "codeExecutionResult", "inlineData", "fileData"] {
+        if part.get_field(key)? is .Some(v) && !is_null_cursor(v) { return .Some(key.clone()) }
+    }
+    .None
+}
+
+priv fn tool_part(part: std.json.Cursor) -> bool fails { std.json.Bad } {
+    has_non_empty_field(part, "functionCall")? || has_non_empty_field(part, "executableCode")?
+}
+
+priv fn gemini_text(mut s: GeminiState, part: std.json.Cursor) -> (bool, Option<str>) fails { std.json.Bad } {
+    let thought = opt_bool(part, "thought")? ?? false
+    let text = opt_str(part, "text")?
+    if text is .Some(t) && !t.is_empty() {
+        if thought { s.saw_thought = true } else { s.saw_content = true }
+    }
+    (thought, move text)
+}
+
 // Error payloads never produce output. Their parts still tell us which token
 // counters must be present before the provider's accounting can be trusted.
 priv fn failed_parts(mut s: GeminiState, doc: std.json.Cursor) fails { std.json.Bad } {
@@ -1302,8 +1323,8 @@ priv fn failed_parts(mut s: GeminiState, doc: std.json.Cursor) fails { std.json.
         if is_null_cursor(items) { continue }
         let parts = items
         while parts.next_elem()? is .Some(part) {
-            if opt_bool(part, "thought")? ?? false { s.saw_thought = true }
-            else { s.saw_content = true }
+            if unsupported_part(part)?.is_some() || tool_part(part)? { s.saw_content = true }
+            else { let _ = gemini_text(mut s, part)? }
         }
     }
 }
@@ -1373,20 +1394,16 @@ priv fn gemini_event(mut s: GeminiState, line: [u8], failed: bool) -> bool needs
                         let parts = raw_parts
                         while parts.next_elem()? is .Some(part) {
                             if terminated { fail invalid("unexpected content after Gemini finishReason") }
-                            let bad_part_found = false
-                            for bad_part in ["functionResponse", "codeExecutionResult", "inlineData", "fileData"] {
-                                if part.get_field(bad_part)? is .Some(v) && !is_null_cursor(v) {
-                                    s.saw_content = true
-                                    if s.text_mode { fail invalid("unsupported Gemini content part '$bad_part'") }
-                                    if s.framing_err.is_none() {
-                                        s.framing_err = .Some("unsupported Gemini content part '$bad_part'")
-                                        clear_gemini_payload(mut s)
-                                    }
-                                    bad_part_found = true
+                            if unsupported_part(part)? is .Some(bad_part) {
+                                s.saw_content = true
+                                if s.text_mode { fail invalid("unsupported Gemini content part '$bad_part'") }
+                                if s.framing_err.is_none() {
+                                    s.framing_err = .Some("unsupported Gemini content part '$bad_part'")
+                                    clear_gemini_payload(mut s)
                                 }
+                                continue
                             }
-                            if bad_part_found { continue }
-                            if has_non_empty_field(part, "functionCall")? || has_non_empty_field(part, "executableCode")? {
+                            if tool_part(part)? {
                                 s.saw_content = true
                                 if s.text_mode { fail invalid("unexpected Gemini tool call; tools are disabled") }
                                 if s.rejected_err.is_none() {
@@ -1395,11 +1412,7 @@ priv fn gemini_event(mut s: GeminiState, line: [u8], failed: bool) -> bool needs
                                 }
                                 continue
                             }
-                            let is_thought = opt_bool(part, "thought")? ?? false
-                            let part_text = opt_str(part, "text")?
-                            if part_text is .Some(t) && !t.is_empty() {
-                                if is_thought { s.saw_thought = true } else { s.saw_content = true }
-                            }
+                            let (is_thought, part_text) = gemini_text(mut s, part)?
                             if s.rejected_err.is_some() || s.oversize || s.framing_err.is_some() { continue }
                             if move part_text is .Some(txt) && !txt.is_empty() {
                                 if is_thought {
