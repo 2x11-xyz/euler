@@ -16,11 +16,11 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
-      - name: Install Blood 0.0.26 for Linux ARM64
+      - name: Install Blood 0.0.30 for Linux ARM64
         working-directory: ${{ runner.temp }}
         run: |
-          curl --fail --silent --show-error --location -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-arm64.tar.gz
-          echo '5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870  blood.tar.gz' | sha256sum --check
+          curl --fail --silent --show-error --location -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-arm64.tar.gz
+          echo 'db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387  blood.tar.gz' | sha256sum --check
           mkdir compiler
           tar -xzf blood.tar.gz -C compiler
           echo "$RUNNER_TEMP/compiler" >> "$GITHUB_PATH"

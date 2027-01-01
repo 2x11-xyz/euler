@@ -123,8 +123,8 @@ priv fn launch_command(mut jobs: Vec<Job>, a: Action, id: u64) -> Option<str>
     let pipes = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(cmd, pipes) catch {
         std.sys.IoError { kind, .. } => {
-            let label = if wrapped { "wrapper $exe" } else { a.argv[0] }
-            return .Some("command failed to launch ($label): $kind")
+            if wrapped { return .Some("command failed to launch (wrapper $exe): $kind") }
+            return .Some("command failed to launch (${a.argv[0]}): $kind")
         },
     }
     jobs.push_linear(Job { id, child, prompt: "", started: std.sys.Clock.now(), timeout_ns: timeout, pending: std.bytes.Bytes.new(), stream: Stream {} })

@@ -166,7 +166,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
         (args.len() == 3 && (args[0] == "--live-responses" || args[0] == "--live-delegate" ||
             args[0] == "--live-code" || args[0] == "--live-classifier")) {
         return provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
-            std.sys.TlsRoots.Live, http.DnsLookup, http.tls.Live } {
+            std.sys.TlsRoots.Live, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, http.tls.Live } {
             try {
                 if args[0] == "login" { provide { std.sys.SystemProcess } { login()? } }
                 else if args[0] == "--stream" { stream_text()? }

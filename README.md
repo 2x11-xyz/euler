@@ -11,7 +11,7 @@ explanations the agents ruled out along the way.
 
 ## Getting started
 
-**Build from source (`v0.1.0-alpha.3`, recommended for the workflow below):** with Blood 0.0.26 and Clang 16+ on Linux,
+**Build from source (`v0.1.0-alpha.3`):** with Blood 0.0.30 and Clang 18+ on Linux ARM64,
 run `blood build -o ./euler` in the checkout ([build instructions](docs/development.md#build-from-source)).
 Linux ARM64 is tested; Linux x86-64 builds are experimental.
 

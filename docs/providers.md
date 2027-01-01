@@ -61,7 +61,7 @@ Start your local server (for example `llama-server` on `127.0.0.1:8080`, `llama 
 EULER_BASE_URL=http://127.0.0.1:8000/v1 ./euler -m openai-compatible/my-model --thinking none "Summarize"
 ```
 
-- Cleartext `http://` is permitted only for IPv4 loopback (`127.0.0.1`, `localhost`; IPv6 literal endpoints are rejected until the HTTP client supports IPv6). Remote custom endpoints must use `https://`.
+- Cleartext `http://` is permitted only for loopback (`127.0.0.1`, `localhost`, `[::1]`). Euler pins cleartext `localhost` to `127.0.0.1`. Remote custom endpoints must use `https://`.
 - Each worker receives only the credential/endpoint environment variables for its selected provider; credentials for other providers are never forwarded.
 - Non-OpenAI providers accept `--thinking none` in addition to `low`, `medium`, `high`, and `xhigh`. Reasoning controls are sent on the wire for OpenAI (`reasoning.effort`), Anthropic (`thinking.budget_tokens`), Google Gemini 2.5+ (`thinkingBudget` / `thinkingLevel`, clamping `xhigh` to `HIGH`), and OpenRouter (`reasoning_effort`, including `"none"`); other `openai-completions` endpoints record the setting without sending an unstandardized parameter.
 - For local/custom providers (`llama.cpp`, `ollama`, `openai-compatible`), Euler pins the normalized base URL in the journal and refuses live continuation if the endpoint changes or is missing. Data retention and logging depend on the chosen provider (`store:false` is sent on OpenAI Responses).

@@ -37,12 +37,18 @@ test "base URL normalization allows loopback http and remote https while rejecti
     assert u3 == "http://127.0.0.1:11434/v1" && l3
     let (u5, l5) = normalize_base_url("https://proxy.example.com/openai/v1/", false, false)?
     assert u5 == "https://proxy.example.com/openai/v1" && !l5
+    let (v6, local) = normalize_base_url("http://[::1]:8080/", false, true)?
+    assert v6 == "http://[::1]:8080/v1" && local
+    let (remote, loopback) = normalize_base_url("https://[2001:db8::1]/v1", false, false)?
+    assert remote == "https://[2001:db8::1]/v1" && !loopback
 
     for bad in [
         "",
         "ftp://127.0.0.1:8080",
-        "http://[::1]:8080/custom/v1",
-        "https://[::1]:8080/v1",
+        "http://[::1]:0",
+        "http://[::1].example.com",
+        "http://[::ffff:127.0.0.1]:8080",
+        "http://[2001:db8::1]/v1",
         "http://example.com/v1",
         "http://192.168.1.10:8080/v1",
         "http://127.0.0.1.evil.com/v1",

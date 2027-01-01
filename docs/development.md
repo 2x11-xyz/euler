@@ -1,6 +1,7 @@
 # Development
 
-Build the alpha on Linux with Git, Clang 16+ and [Blood](https://github.com/anomalyco/blood#get-started).
+Build the alpha on Linux with Git, Clang 18+ on ARM64 (16+ on x86-64) and [Blood](https://github.com/anomalyco/blood#get-started).
+Blood fetches and links the AWS-LC TLS backend at build time. Its TLS integration is [unaudited](https://github.com/anomalyco/blood/releases/tag/v0.0.30); use this preview for evaluation, not production.
 
 ## Build from source
 
@@ -9,11 +10,11 @@ Linux ARM64 is the only tested platform and the only one with a
 Linux x86-64 builds are experimental. Euler relies on Linux’s `/proc`, so it
 doesn’t run natively on macOS or Windows.
 
-Euler pins Blood **0.0.26**. If you already use Blood, run `blood toolchain install 0.0.26`
+Euler pins Blood **0.0.30**. If you already use Blood, run `blood toolchain install 0.0.30`
 to add that version alongside your current one. Otherwise, install it for your user:
 
 ```sh
-curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.30
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 

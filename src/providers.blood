@@ -208,7 +208,8 @@ priv fn is_valid_port(port: str) -> bool {
 }
 
 priv fn is_loopback_authority(authority: str) -> bool {
-    if authority == "localhost" || authority == "127.0.0.1" { return true }
+    if authority == "localhost" || authority == "127.0.0.1" || authority == "[::1]" { return true }
+    if authority.starts_with("[::1]:") { return is_valid_port(authority[6..]) }
     if authority.starts_with("localhost:") { return is_valid_port(authority[10..]) }
     if authority.starts_with("127.0.0.1:") { return is_valid_port(authority[10..]) }
     false
@@ -239,13 +240,10 @@ priv fn normalize_base_url(raw: str, allow_bare_host: bool, append_v1_if_root: b
     if authority.is_empty() || authority.contains("@") || authority.starts_with(":") || authority.ends_with(":") {
         fail invalid("provider base URL has invalid authority")
     }
-    if authority.starts_with("[") {
-        fail invalid("IPv6 literal endpoints are not supported by the current HTTP client; use 127.0.0.1 or localhost for local servers")
-    }
     if path.contains("..") { fail invalid("provider base URL must not contain '..'") }
     let loopback = is_loopback_authority(authority)
     if is_http && !loopback {
-        fail invalid("cleartext http:// is only allowed for localhost or 127.0.0.1; use https:// for remote endpoints")
+        fail invalid("cleartext http:// is only allowed for localhost, 127.0.0.1 or [::1]; use https:// for remote endpoints")
     }
     let end = url.len()
     while end > 0 && url[end - 1..end] == "/" { end -= 1 }

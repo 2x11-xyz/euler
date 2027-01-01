@@ -63,11 +63,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
     let args = std.os.args()
     if args.len() == 2 && args[0] == "--stream" {
         return provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
-            std.sys.TlsRoots.Live, http.DnsLookup, http.tls.Live } { euler.fixture_stream(args[1])? }
+            std.sys.TlsRoots.Live, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, http.tls.Live } { euler.fixture_stream(args[1])? }
     }
     if args.len() == 5 && args[0] == "--live-wire" {
         return provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
-            std.sys.TlsRoots.Live, http.DnsLookup, http.tls.Live } { euler.fixture_wire(args)? }
+            std.sys.TlsRoots.Live, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, http.tls.Live } { euler.fixture_wire(args)? }
     }
     provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Live, std.sys.Poll.Live, std.os.Libc, euler.Metadata, euler.TerminalInput } { euler.fixture_cli()? }
 }

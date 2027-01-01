@@ -1,7 +1,7 @@
 Package {
     name: "euler"
     version: "0.1.0-alpha.3"
-    toolchain: "0.0.26"
+    toolchain: "0.0.30"
     entry: "euler.main"
     ffi: Ffi { symbols: ["flistxattr", "fgetxattr", "faccessat", "tcflush"] }
     deps: [
@@ -9,9 +9,10 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
