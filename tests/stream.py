@@ -69,8 +69,12 @@ def request(root, prompt, status=200, *, thinking=None):
 
 
 def exercise(root):
+    malformed = sp.run([BIN, '--stream'], input=b'{', env={'EULER_MODEL': 'ollama/local'},
+                       cwd=root, capture_output=True, timeout=3)
+    assert malformed.returncode and b'JSON text request' in malformed.stderr and b'API_KEY' not in malformed.stderr
     for key in ('', 'op://vault/key', 'invalid key'):
-        result = sp.run([BIN, '--stream'], input=b'{}', env={'OPENAI_API_KEY': key, 'HOME': str(root)},
+        result = sp.run([BIN, '--stream'], input=b'{"input":"hi","model":"openai/gpt-5"}',
+                        env={'OPENAI_API_KEY': key, 'HOME': str(root)},
                         cwd=root, capture_output=True, timeout=3)
         assert result.returncode and not result.stdout and b'OPENAI_API_KEY' in result.stderr
     for raw in (b'{', b'{"input":"x"}{}', b'{"input":" "}', b'{"input":"x","tools":[]}',

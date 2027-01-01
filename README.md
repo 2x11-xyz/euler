@@ -11,17 +11,15 @@ explanations the agents ruled out along the way.
 
 ## Getting started
 
-**Build from source (`v0.1.0-alpha.3`, recommended for the workflow below):** with Blood 0.0.26 and Clang 16+ on Linux,
+**Build from source (`v0.1.0-alpha.3`):** with Blood 0.0.30 and Clang 18+ on Linux ARM64,
 run `blood build -o ./euler` in the checkout ([build instructions](docs/development.md#build-from-source)).
 Linux ARM64 is tested; Linux x86-64 builds are experimental.
 
-> **Prebuilt binary notice:** The latest published GitHub release archive is currently
-> [v0.1.0-alpha.2](https://github.com/2x11-xyz/euler/releases/tag/v0.1.0-alpha.2) (Linux ARM64, glibc 2.36+), which
-> **predates** `OPENAI_API_KEY` coding auth, `-c`/`--continue`, plain-text redirected stdout, and the `EULER_EXEC`
-> sandbox wrapper hook. Do **not** rely on `EULER_EXEC` with `v0.1.0-alpha.2`; build from this checkout until
-> `v0.1.0-alpha.3` is published.
+> **Prebuilt binary:** Use `v0.1.0-alpha.3` from [Releases](https://github.com/2x11-xyz/euler/releases)
+> or build this checkout. Older archives lack multi-provider support. In particular, `v0.1.0-alpha.2`
+> does **not** enforce the `EULER_EXEC` wrapper.
 
-From the checkout, sign in with ChatGPT (or export `OPENAI_API_KEY`):
+From the checkout, sign in with ChatGPT, export any supported provider API key (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `OPENCODE_API_KEY`, etc.), or point at local `llama.cpp` / Ollama (`./euler providers`):
 
 ```sh
 ./euler login
@@ -32,13 +30,15 @@ From a trusted project directory, run a headless task or start an interactive se
 ```sh
 /path/to/euler "Find out why the build is failing, fix it, and show me how you verified the fix."
 /path/to/euler -c "Add a regression test for that fix."
+/path/to/euler -m anthropic/claude-sonnet-4-6 "Explain the retry logic"
+/path/to/euler -m llama.cpp/qwen3-coder --thinking none "Summarize this repo"
 ```
 
 Euler prints plain text to stdout (`--json` for JSON), reads piped stdin prompts, edits files and runs commands as you without a sandbox (set `EULER_EXEC="..."` to wrap commands in a sandbox like `bwrap`, or `EULER_ASK=1` to confirm each action).
-Prompts and selected context go to OpenAI and use your ChatGPT quota or `OPENAI_API_KEY`.
+Prompts and selected context go only to the chosen provider ([supported providers and local inference](docs/providers.md)).
 
 ## Documentation
 
-[Research](docs/research.md) · [Coding](docs/coding.md) · [Decisions](docs/decisions.md) · [Integrations](docs/clients.md) · [Development](docs/development.md)
+[Providers](docs/providers.md) · [Research](docs/research.md) · [Coding](docs/coding.md) · [Decisions](docs/decisions.md) · [Integrations](docs/clients.md) · [Development](docs/development.md)
 
 Written in [Blood](https://github.com/anomalyco/blood). [MIT license](LICENSE).

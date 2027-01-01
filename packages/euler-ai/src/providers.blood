@@ -1,0 +1,324 @@
+namespace euler_ai
+
+@derive(Copy, Eq)
+pub enum WireApi {
+    OpenAiResponses,
+    OpenAiCompletions,
+    AnthropicMessages,
+    GoogleGemini,
+}
+
+pub struct ProviderInfo {
+    id: str,
+    api: WireApi,
+    base_url: str,
+    api_key_env: str,
+    alt_key_env: str,
+    base_url_env: str,
+    default_model: str,
+    local: bool,
+    require_key: bool,
+    stream_options: bool,
+    supports_reasoning_effort: bool,
+}
+
+pub const PROVIDER_IDS: [str; 16] = [
+    "openai",
+    "anthropic",
+    "google",
+    "groq",
+    "xai",
+    "deepseek",
+    "mistral",
+    "cerebras",
+    "fireworks",
+    "together",
+    "openrouter",
+    "opencode-go",
+    "opencode",
+    "llama.cpp",
+    "ollama",
+    "openai-compatible",
+]
+
+pub const PROVIDER_KEY_ENVS: [str; 18] = [
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GROQ_API_KEY",
+    "XAI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "MISTRAL_API_KEY",
+    "CEREBRAS_API_KEY",
+    "FIREWORKS_API_KEY",
+    "TOGETHER_API_KEY",
+    "OPENROUTER_API_KEY",
+    "OPENCODE_API_KEY",
+    "OPENCODE_GO_API_KEY",
+    "LLAMA_API_KEY",
+    "OLLAMA_API_KEY",
+    "EULER_API_KEY",
+]
+
+pub fn provider_info(id: str) -> Option<ProviderInfo> {
+    match id {
+        "openai" => .Some(ProviderInfo {
+            id: "openai", api: .OpenAiResponses, base_url: "https://api.openai.com/v1",
+            api_key_env: "OPENAI_API_KEY", alt_key_env: "", base_url_env: "",
+            default_model: RESPONSE_MODEL, local: false, require_key: true,
+            stream_options: false, supports_reasoning_effort: true,
+        }),
+        "anthropic" => .Some(ProviderInfo {
+            id: "anthropic", api: .AnthropicMessages, base_url: "https://api.anthropic.com/v1",
+            api_key_env: "ANTHROPIC_API_KEY", alt_key_env: "ANTHROPIC_AUTH_TOKEN", base_url_env: "",
+            default_model: "claude-sonnet-4-6", local: false, require_key: true,
+            stream_options: false, supports_reasoning_effort: false,
+        }),
+        "google" => .Some(ProviderInfo {
+            id: "google", api: .GoogleGemini, base_url: "https://generativelanguage.googleapis.com/v1beta",
+            api_key_env: "GEMINI_API_KEY", alt_key_env: "GOOGLE_API_KEY", base_url_env: "",
+            default_model: "gemini-2.5-pro", local: false, require_key: true,
+            stream_options: false, supports_reasoning_effort: false,
+        }),
+        "groq" => .Some(ProviderInfo {
+            id: "groq", api: .OpenAiCompletions, base_url: "https://api.groq.com/openai/v1",
+            api_key_env: "GROQ_API_KEY", alt_key_env: "", base_url_env: "",
+            default_model: "llama-3.3-70b-versatile", local: false, require_key: true,
+            stream_options: true, supports_reasoning_effort: false,
+        }),
+        "xai" => .Some(ProviderInfo {
+            id: "xai", api: .OpenAiCompletions, base_url: "https://api.x.ai/v1",
+            api_key_env: "XAI_API_KEY", alt_key_env: "", base_url_env: "",
+            default_model: "grok-3", local: false, require_key: true,
+            stream_options: true, supports_reasoning_effort: false,
+        }),
+        "deepseek" => .Some(ProviderInfo {
+            id: "deepseek", api: .OpenAiCompletions, base_url: "https://api.deepseek.com",
+            api_key_env: "DEEPSEEK_API_KEY", alt_key_env: "", base_url_env: "",
+            default_model: "deepseek-reasoner", local: false, require_key: true,
+            stream_options: true, supports_reasoning_effort: false,
+        }),
+        "mistral" => .Some(ProviderInfo {
+            id: "mistral", api: .OpenAiCompletions, base_url: "https://api.mistral.ai/v1",
+            api_key_env: "MISTRAL_API_KEY", alt_key_env: "", base_url_env: "",
+            default_model: "devstral-medium-latest", local: false, require_key: true,
+            stream_options: false, supports_reasoning_effort: false,
+        }),
+        "cerebras" => .Some(ProviderInfo {
+            id: "cerebras", api: .OpenAiCompletions, base_url: "https://api.cerebras.ai/v1",
+            api_key_env: "CEREBRAS_API_KEY", alt_key_env: "", base_url_env: "",
+            default_model: "llama-3.3-70b", local: false, require_key: true,
+            stream_options: true, supports_reasoning_effort: false,
+        }),
+        "fireworks" => .Some(ProviderInfo {
+            id: "fireworks", api: .OpenAiCompletions, base_url: "https://api.fireworks.ai/inference/v1",
+            api_key_env: "FIREWORKS_API_KEY", alt_key_env: "", base_url_env: "",
+            default_model: "accounts/fireworks/models/deepseek-v3", local: false, require_key: true,
+            stream_options: true, supports_reasoning_effort: false,
+        }),
+        "together" => .Some(ProviderInfo {
+            id: "together", api: .OpenAiCompletions, base_url: "https://api.together.xyz/v1",
+            api_key_env: "TOGETHER_API_KEY", alt_key_env: "", base_url_env: "",
+            default_model: "Qwen/Qwen2.5-Coder-32B-Instruct", local: false, require_key: true,
+            stream_options: true, supports_reasoning_effort: false,
+        }),
+        "openrouter" => .Some(ProviderInfo {
+            id: "openrouter", api: .OpenAiCompletions, base_url: "https://openrouter.ai/api/v1",
+            api_key_env: "OPENROUTER_API_KEY", alt_key_env: "", base_url_env: "",
+            default_model: "anthropic/claude-sonnet-4", local: false, require_key: true,
+            stream_options: true, supports_reasoning_effort: true,
+        }),
+        "opencode-go" => .Some(ProviderInfo {
+            id: "opencode-go", api: .OpenAiCompletions, base_url: "https://opencode.ai/zen/go/v1",
+            api_key_env: "OPENCODE_GO_API_KEY", alt_key_env: "OPENCODE_API_KEY", base_url_env: "",
+            default_model: "deepseek-v4-pro", local: false, require_key: true,
+            stream_options: true, supports_reasoning_effort: false,
+        }),
+        "opencode" => .Some(ProviderInfo {
+            id: "opencode", api: .OpenAiCompletions, base_url: "https://opencode.ai/zen/v1",
+            api_key_env: "OPENCODE_API_KEY", alt_key_env: "", base_url_env: "",
+            default_model: "deepseek-v4-pro", local: false, require_key: true,
+            stream_options: true, supports_reasoning_effort: false,
+        }),
+        "llama.cpp" => .Some(ProviderInfo {
+            id: "llama.cpp", api: .OpenAiCompletions, base_url: "http://127.0.0.1:8080/v1",
+            api_key_env: "LLAMA_API_KEY", alt_key_env: "", base_url_env: "LLAMA_BASE_URL",
+            default_model: "", local: true, require_key: false,
+            stream_options: true, supports_reasoning_effort: false,
+        }),
+        "ollama" => .Some(ProviderInfo {
+            id: "ollama", api: .OpenAiCompletions, base_url: "http://127.0.0.1:11434/v1",
+            api_key_env: "OLLAMA_API_KEY", alt_key_env: "", base_url_env: "OLLAMA_HOST",
+            default_model: "", local: true, require_key: false,
+            stream_options: true, supports_reasoning_effort: false,
+        }),
+        "openai-compatible" => .Some(ProviderInfo {
+            id: "openai-compatible", api: .OpenAiCompletions, base_url: "",
+            api_key_env: "EULER_API_KEY", alt_key_env: "", base_url_env: "EULER_BASE_URL",
+            default_model: "", local: true, require_key: false,
+            stream_options: true, supports_reasoning_effort: false,
+        }),
+        _ => .None,
+    }
+}
+
+pub fn wire_api_name(api: WireApi) -> str {
+    match api {
+        .OpenAiResponses => "openai-responses",
+        .OpenAiCompletions => "openai-completions",
+        .AnthropicMessages => "anthropic-messages",
+        .GoogleGemini => "google-gemini",
+    }
+}
+
+pub fn split_canonical_model(canonical: str) -> (str, str) fails { Error } {
+    let pair = std.text.split_once(canonical, "/") catch {
+        std.NotFound {} => fail invalid("missing provider prefix in model"),
+    }
+    if provider_info(pair.before).is_none() || pair.after.is_empty() {
+        fail invalid("unsupported provider in model")
+    }
+    // OpenRouter's routing models include the vendor in the wire ID. Accept both
+    // the short selection and the fully qualified ID returned by the catalog.
+    if canonical == "openrouter/auto" || canonical == "openrouter/free" {
+        return (move pair.before, canonical.clone())
+    }
+    (move pair.before, move pair.after)
+}
+
+priv fn is_valid_port(port: str) -> bool {
+    if port.is_empty() || port.len() > 5 { return false }
+    let value: u64 = 0
+    for c in port.chars() {
+        if c < 48 || c > 57 { return false }
+        value = value * 10 + (c.to_u64() - 48)
+    }
+    value >= 1 && value <= 65535
+}
+
+priv fn is_loopback_authority(authority: str) -> bool {
+    if authority == "localhost" || authority == "127.0.0.1" || authority == "[::1]" { return true }
+    if authority.starts_with("[::1]:") { return is_valid_port(authority[6..]) }
+    if authority.starts_with("localhost:") { return is_valid_port(authority[10..]) }
+    if authority.starts_with("127.0.0.1:") { return is_valid_port(authority[10..]) }
+    false
+}
+
+pub fn normalize_base_url(raw: str, allow_bare_host: bool, append_v1_if_root: bool) -> (str, bool) fails { Error } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 512 { fail invalid("invalid provider base URL") }
+    let url = if allow_bare_host && !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        "http://$trimmed"
+    } else {
+        trimmed.clone()
+    }
+    let bytes: [u8] = url
+    for b in bytes {
+        if b <= 32 || b > 126 || b == '?' || b == '#' || b == '\\' {
+            fail invalid("provider base URL contains invalid characters")
+        }
+    }
+    let is_http = url.starts_with("http://")
+    let is_https = url.starts_with("https://")
+    if !is_http && !is_https { fail invalid("provider base URL must start with https:// or http://") }
+    let rest = if is_http { url[7..] } else { url[8..] }
+    if rest.is_empty() || rest.starts_with("/") { fail invalid("provider base URL is missing a host") }
+    let slash = rest.find_byte_in(0, rest.len(), '/')
+    let authority = rest[..slash]
+    let path = rest[slash..]
+    if authority.is_empty() || authority.contains("@") || authority.starts_with(":") || authority.ends_with(":") {
+        fail invalid("provider base URL has invalid authority")
+    }
+    if path.contains("..") { fail invalid("provider base URL must not contain '..'") }
+    let loopback = is_loopback_authority(authority)
+    if is_http && !loopback {
+        fail invalid("cleartext http:// is only allowed for localhost, 127.0.0.1 or [::1]; use https:// for remote endpoints")
+    }
+    let end = url.len()
+    while end > 0 && url[end - 1..end] == "/" { end -= 1 }
+    let clean = if is_http && (authority == "localhost" || authority.starts_with("localhost:")) {
+        // Canonicalize cleartext localhost to literal 127.0.0.1 so DNS cannot redirect cleartext off loopback.
+        "http://127.0.0.1${url[16..end]}"
+    } else {
+        url[..end].clone()
+    }
+    if append_v1_if_root && (path.is_empty() || path == "/") {
+        clean.push("/v1")
+    }
+    let parsed = http.parse_url(clean) catch {
+        http.BadUrl { .. } => fail invalid("invalid provider base URL"),
+    }
+    if parsed.port == 0 { fail invalid("invalid provider base URL port") }
+    (move clean, loopback)
+}
+
+pub fn resolve_provider_base_url(info: ProviderInfo) -> (str, http.StreamConfig)
+    needs { std.sys.Env } fails { Error } {
+    if !info.local {
+        return (info.base_url.clone(), .{})
+    }
+    let env_val: Option<str> = if !info.base_url_env.is_empty() { std.sys.Env.var(info.base_url_env) } else { .None }
+    let raw = match env_val {
+        .Some(v) => {
+            if v.trim().is_empty() {
+                if info.base_url.is_empty() { fail invalid("provider ${info.id} requires ${info.base_url_env}") }
+                info.base_url.clone()
+            } else { v }
+        },
+        .None => {
+            if info.base_url.is_empty() { fail invalid("provider ${info.id} requires ${info.base_url_env}") }
+            info.base_url.clone()
+        },
+    }
+    let allow_bare = info.id == "ollama"
+    let append_v1 = info.id == "llama.cpp" || info.id == "ollama"
+    let (base, loopback) = normalize_base_url(raw, allow_bare, append_v1)?
+    let cfg = http.StreamConfig {
+        allow_http: loopback && base.starts_with("http://"),
+        allow_private_ips: true,
+    }
+    (move base, cfg)
+}
+
+pub fn provider_endpoint(info: ProviderInfo, model_id: str) -> (str, http.StreamConfig)
+    needs { std.sys.Env } fails { Error } {
+    let (base, cfg) = resolve_provider_base_url(info)?
+    let url = match info.api {
+        .OpenAiResponses => "$base/responses",
+        .OpenAiCompletions => "$base/chat/completions",
+        .AnthropicMessages => "$base/messages",
+        .GoogleGemini => "$base/models/$model_id:streamGenerateContent?alt=sse",
+    }
+    (move url, cfg)
+}
+
+pub fn provider_models_url(info: ProviderInfo) -> (str, http.StreamConfig)
+    needs { std.sys.Env } fails { Error } {
+    let (base, cfg) = resolve_provider_base_url(info)?
+    ("$base/models", cfg)
+}
+
+priv fn check_token(info: ProviderInfo, token: str) fails { Error } {
+    if info.require_key && token.trim().is_empty() { fail invalid("missing ${info.id} API key") }
+}
+
+pub fn provider_token(info: ProviderInfo) -> (str, bool) needs { std.sys.Env } fails { Error } {
+    // Returns (token, use_bearer_for_anthropic). For local providers token may be empty.
+    if !info.api_key_env.is_empty() && api_token(info.api_key_env) is .Some(key) {
+        return (move key, false)
+    }
+    if !info.alt_key_env.is_empty() && api_token(info.alt_key_env) is .Some(key) {
+        return (move key, true)
+    }
+    if info.require_key {
+        if !info.alt_key_env.is_empty() {
+            fail invalid("Provider ${info.id} requires ${info.api_key_env} (or ${info.alt_key_env})")
+        }
+        fail invalid("Provider ${info.id} requires ${info.api_key_env}")
+    }
+    ("", false)
+}
+
+pub const THINKING: str = "high"

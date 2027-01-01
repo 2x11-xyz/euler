@@ -4,13 +4,13 @@ Run coding tasks from Python, connect an editor, or build your own client.
 
 | Interface | What you need | Authentication |
 | --- | --- | --- |
-| [Python](#run-coding-tasks-from-python), [Zed](#connect-an-acp-editor), [Herdr](#herdr) | [Source checkout with a built binary](development.md#build-from-source) | `./euler login` or `OPENAI_API_KEY` |
-| [Coding RPC](#coding-rpc), [research RPC](research.md#research-rpc) | Binary only | `./euler login` or `OPENAI_API_KEY` for live calls |
-| [Text streaming](#stream-one-text-reply) | Binary only | `OPENAI_API_KEY` |
+| [Python](#run-coding-tasks-from-python), [Zed](#connect-an-acp-editor), [Herdr](#herdr) | [Source checkout with a built binary](development.md#build-from-source) | `./euler login`, any supported provider API key, or local `llama.cpp`/Ollama ([Providers](providers.md)) |
+| [Coding RPC](#coding-rpc), [research RPC](research.md#research-rpc) | Binary only | `./euler login`, any supported provider API key, or local endpoint for live calls |
+| [Text streaming](#stream-one-text-reply) | Binary only | `OPENAI_API_KEY` (not ChatGPT login), any other provider API key, or local endpoint |
 
 ## Run coding tasks from Python
 
-Run this with Python 3.10+ in a trusted checkout, or put the Euler checkout on `PYTHONPATH` and run from your project. Each task sends selected project context to OpenAI using your ChatGPT session when signed in (`./euler login`), or falls back to `OPENAI_API_KEY` inherited from your environment if not signed in. Unset `OPENAI_API_KEY` in the caller environment if you want to prevent API-key billing.
+Run this with Python 3.10+ in a trusted checkout, or put the Euler checkout on `PYTHONPATH` and run from your project. Each task sends selected project context to the chosen provider: pass `model="PROVIDER/MODEL"` explicitly (or set `EULER_MODEL`) to constrain the destination. When `model` and `EULER_MODEL` are omitted, Euler uses your ChatGPT session (`./euler login`) or `OPENAI_API_KEY` first, and otherwise falls back to the first configured hosted provider API key in the inherited environment (see [Providers](providers.md)). To prevent unexpected API-key billing or routing, pass an explicit `model=` or isolate provider key environment variables in the caller environment.
 
 ```python
 from integrations import euler
@@ -133,7 +133,7 @@ Build Euler, run `./euler login`, and configure an [Agent Client Protocol](https
 
 Open a trusted project and start a new chat. The adapter launches the adjacent checkout's `./euler` binary, stores chats under `~/.local/share/euler/runs/acp`, allows up to 4 open sessions at once, and supports `session/list`, `session/load`, and `session/close`.
 
-- **Model and thinking:** Choose both before the first prompt. The list comes from `./euler models` (if unavailable, the native default stays selectable). Follow-ups keep both; start a new thread to change them.
+- **Model and thinking:** Choose both before the first prompt. With `EULER_MODEL=PROVIDER/MODEL`, the editor queries only `./euler models PROVIDER`; otherwise it uses `./euler models`. If discovery fails, the native default stays selectable. Follow-ups keep both; start a new thread to change them.
 - **Files and commands:** Euler works on saved files, not editor buffers. Tool cards show edits and commands. Commands run as you without a sandbox. Text and resource links are references, not permission to fetch remote URLs.
 - **Thread history:** Reopen completed, closed chats from the original project to replay messages and tool cards without calling the model, rerunning commands, or renewing permissions. "Why #N" shows the recorded reason for journal event `N`.
 - **Research view:** Send `/decisions NAME.jsonl` in Zed for a local view of delegation, worker findings, rejected alternatives, reasons, and evidence IDs from a verified, completed journal in the project root (no model or MCP calls; not added to coding history). Limits: 4 MiB journal and 64 KiB report; use `/path/to/euler verify JOURNAL` for larger runs.
@@ -152,7 +152,7 @@ Progress appears in the sidebar. The pane shows actions and results. If you star
 
 ## Stream one text reply
 
-With `OPENAI_API_KEY` set in the environment, run the binary once per request. This uses OpenAI API quota, **not** `./euler login`.
+With any supported API key (such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `OPENCODE_API_KEY`) or a local server (`llama.cpp`, `ollama`, `openai-compatible`), run the binary once per request. For `openai/*`, `--stream` uses `OPENAI_API_KEY` and **not** `./euler login` (when `model` is omitted and `OPENAI_API_KEY` is unset, `--stream` skips ChatGPT OAuth and picks `EULER_MODEL` or the first configured API-key provider).
 
 ```sh
 printf '%s\n' '{"instructions":"Be brief.","input":"What is a story arc?"}' | ./euler --stream
@@ -164,12 +164,12 @@ Send one JSON object (up to 1 MiB) and close stdin. Only `input` is required.
 | --- | --- | --- |
 | `input` | *(required)* | Caller owns conversation history and authorizes context |
 | `instructions` | *(none)* | System/developer instructions |
-| `model` | `gpt-6.3-astra` | Fails without fallback if unsupported |
-| `thinking` | `low` | Also accepts `"none"` on supported models (e.g. `gpt-5.4-mini`); coding and research keep standard levels |
+| `model` | `EULER_MODEL`, else `gpt-6.3-astra` (or first configured API-key provider) | Explicit `""`, `null`, or non-string values are rejected; fails without fallback if unsupported |
+| `thinking` | `low` | Accepts `"none"` on supported models; Anthropic and Gemini 2.5 fail preflight if `max_output_tokens <= thinking budget` |
 | `max_output_tokens` | `4096` | Integer `16`–`16384` |
 
 Display `{"delta":"..."}` as provisional text and accept the answer only on a final `{"usage":...}` record **and** exit `0`. Usage reports input, output, and cached input tokens when available. A nonzero exit or signal means discard partial text; missing usage means unknown cost, not zero. To cancel, send `SIGTERM` and wait for exit (closes the connection, not necessarily provider billing).
 
-Each invocation makes one Responses request with `store:false` and no tools, retries, fallback, workspace, or Euler journal. Treat stdout as private, note that OpenAI's retention policies still apply, and keep API keys out of prompts and command lines.
+Each invocation makes one streaming request to the selected provider (`store:false` on OpenAI Responses; native streaming requests on Anthropic Messages, Google Gemini, and OpenAI-compatible Chat Completions) with no tools, retries, fallback, workspace, or Euler journal. Treat stdout as private, review the selected provider's retention policies, and keep API keys out of prompts and command lines.
 
 [Euler](../README.md) · [Coding in the terminal](coding.md) · [Research RPC](research.md#research-rpc)

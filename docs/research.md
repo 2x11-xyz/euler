@@ -6,7 +6,7 @@ To explore a finished investigation without signing in, [verify the sample run](
 
 ## Run a live study
 
-[Sign in with ChatGPT](../README.md#getting-started) or set `OPENAI_API_KEY` (when signed in, Euler uses your ChatGPT session; otherwise it falls back to `OPENAI_API_KEY`). Live studies send your inputs to OpenAI and spend ChatGPT quota or OpenAI API billing. Remove secrets first; Euler catches only some credential formats.
+[Sign in with ChatGPT](../README.md#getting-started), set any supported provider API key, or configure a local server (`./euler providers`). For `openai/*`, a ChatGPT login takes precedence over `OPENAI_API_KEY`. Live studies send your inputs to the selected provider (pinned in the journal, including the normalized base URL for local/custom endpoints) and spend that provider's quota or billing. Remove secrets first; Euler catches only some credential formats.
 
 Save this as `study.json` in a private directory. Euler writes its journal there too.
 The examples use `./euler` from the extracted folder. If you work elsewhere, use the absolute path to the binary.
@@ -59,11 +59,11 @@ Verified 12 events and their citation visibility.
 
 Use `./euler verify JOURNAL.jsonl --decisions` to omit provider traces from a completed research report (journals up to 4 MiB). Verification checks that every decision cites evidence available to that agent at the time; it does not establish that a claim is true or that the file is authentic.
 
-To rerun this study live, use `examples/visits.json` from the source checkout (not included in the release archive, and not the `.jsonl` journal). After signing in, `./euler run examples/visits.json` sends the synthetic data to OpenAI for four independent worker calls across two slots plus one synthesis call, using quota.
+To rerun this study live, use `examples/visits.json` from the source checkout (not included in the release archive, and not the `.jsonl` journal). After configuring a provider, `./euler run examples/visits.json` sends the synthetic data to that provider for four independent worker calls across two slots plus one synthesis call, using quota or local inference.
 
 ## Resume an interrupted run
 
-Always pass the journal path printed by `run`, not the input spec. Only resume private journals you trust, because resuming sends their pinned inputs to OpenAI.
+Always pass the journal path printed by `run`, not the input spec. Only resume private journals you trust, because resuming sends their pinned inputs to the provider (and endpoint, for local/custom providers) recorded in the journal.
 
 ```sh
 ./euler status JOURNAL.jsonl

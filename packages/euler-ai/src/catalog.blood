@@ -1,0 +1,152 @@
+namespace euler_ai
+
+/// Return complete, selectable provider/model names, one per line. Never follow a
+/// provider-supplied URL with credentials: only the escaped cursor can change.
+pub fn catalog(info: ProviderInfo, token: str, alt_auth: bool = false) -> str
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
+    fails { Error } {
+    check_token(info, token)?
+    let (base, cfg) = provider_models_url(info)?
+    let url = base.clone()
+    let lines = ""
+    let remaining = 4 * MAX_FRAME
+    for _ in 0..16 {
+        cfg.max_body_bytes = .Some(remaining)
+        let body = catalog_request(info, url, token, alt_auth, cfg)?
+        remaining -= body.len()
+        let next = catalog_next(base, info.api, body)?
+        lines.push(provider_catalog_models(info.id, info.api, body)?)
+        let .Some(page) = move next else {
+            if lines.is_empty() { fail invalid("no selectable models in ${info.id} model catalog") }
+            return move lines
+        }
+        if page == url || remaining == 0 { break }
+        url = move page
+    }
+    fail invalid("${info.id} model catalog pagination limit reached")
+}
+
+priv fn catalog_next(base: str, api: WireApi, body: str) -> Option<str> fails { Error } {
+    if api != .GoogleGemini && api != .AnthropicMessages { return .None }
+    try {
+        let doc = std.json.Cursor.new(body)
+        let google = api == .GoogleGemini
+        let token = if google {
+            opt_str(doc, "nextPageToken")? ?? return .None
+        } else {
+            if !(opt_bool(doc, "has_more")? ?? false) { return .None }
+            doc.field("last_id")?.as_str()?
+        }
+        if google && token.is_empty() { return .None }
+        if token.is_empty() || token.len() > 4096 { fail invalid("invalid catalog cursor") }
+        let next = ""
+        std.url.push_with_query(mut next, base, if google { "pageToken" } else { "after_id" }, token)
+        .Some(move next)
+    } catch {
+        std.json.Bad { .. } => fail invalid("malformed model catalog cursor"),
+        _ => ?,
+    }
+}
+
+priv fn catalog_request(info: ProviderInfo, url: str, token: str, alt_auth: bool, cfg: http.StreamConfig) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { Error } {
+    let provider_id = info.id
+    try {
+        let req = http.ClientRequest.get(url).with_timeout(.{ total_ms: 15_000 })
+        match info.api {
+            .AnthropicMessages => {
+                req = req.with_header("anthropic-version", "2023-06-01")?
+                if alt_auth { req = req.with_bearer(token)? }
+                else { req = req.with_header("x-api-key", token)? }
+            },
+            .GoogleGemini => {
+                req = req.with_header("x-goog-api-key", token)?
+            },
+            .OpenAiResponses | .OpenAiCompletions => {
+                if !token.is_empty() { req = req.with_bearer(token)? }
+            },
+        }
+        let stream = http.HttpStream.open(req, cfg)?
+        defer http.HttpStream.close(move stream)
+        let status = stream.status()
+        if status != 200 { fail invalid("$provider_id model catalog request failed (HTTP $status)") }
+        stream.read_all_text()?
+    } catch {
+        http.InvalidHeader.EmptyName => fail invalid("invalid $provider_id authorization header"),
+        http.InvalidHeader.EmptyBearerToken => fail invalid("invalid $provider_id authorization header"),
+        http.InvalidHeader.BadNameByte { .. } => fail invalid("invalid $provider_id authorization header"),
+        http.InvalidHeader.BadValueByte { .. } => fail invalid("invalid $provider_id authorization header"),
+        http.ClientError.Request { .. } => fail invalid("cannot connect to $provider_id model catalog"),
+        http.ClientError.Response { .. } => fail invalid("cannot read $provider_id model catalog"),
+        _ => ?,
+    }
+}
+
+test "catalog pagination keeps credentials on the configured origin and rejects missing cursors" {
+    let base = "https://example.org/v1/models"
+    assert catalog_next(base, .GoogleGemini, "{\"nextPageToken\":\"a&x=2\"}")? == .Some("$base?pageToken=a%26x%3D2")
+    assert catalog_next(base, .AnthropicMessages, "{\"has_more\":true,\"last_id\":\"m1\"}")? == .Some("$base?after_id=m1")
+    assert (try catalog_next(base, .AnthropicMessages, "{\"has_more\":true}")).is_err()
+    assert catalog_next(base, .GoogleGemini, "{\"models\":[]}")?.is_none()
+    assert catalog_next(base, .GoogleGemini, "{\"nextPageToken\":\"\"}")?.is_none()
+}
+
+priv fn provider_catalog_models(provider_id: str, api: WireApi, body: str) -> str fails { Error } {
+    try {
+        let docs = std.json.Cursor.new(body)
+        let .Some(doc) = docs.next_doc()? else { fail invalid("empty $provider_id model catalog") }
+        if docs.next_doc()?.is_some() { fail invalid("expected one $provider_id model catalog") }
+        let lines = ""
+        if api == .GoogleGemini {
+            let models = doc.field("models")?
+            while models.next_elem()? is .Some(item) {
+                if item.get_field("supportedGenerationMethods")? is .Some(raw_methods) && !is_null_cursor(raw_methods) {
+                    let methods = raw_methods
+                    let supports_gen = false
+                    while methods.next_elem()? is .Some(m) {
+                        let method = m.as_str()?
+                        if method == "generateContent" || method == "streamGenerateContent" {
+                            supports_gen = true
+                        }
+                    }
+                    if !supports_gen { continue }
+                }
+                let raw_name = item.field("name")?.as_str()?
+                let slug = raw_name.strip_prefix("models/") ?? raw_name
+                let canonical = selected_model("$provider_id/$slug", THINKING, true) catch { Error { .. } => continue }
+                lines.push("$canonical\n")
+            }
+        } else if body.trim().starts_with("[") {
+            let arr = doc
+            let saw_elem = false
+            while arr.next_elem()? is .Some(item) {
+                saw_elem = true
+                let slug = item.field("id")?.as_str()?
+                let canonical = selected_model("$provider_id/$slug", THINKING, true) catch { Error { .. } => continue }
+                lines.push("$canonical\n")
+            }
+            if !saw_elem { fail invalid("no selectable models in $provider_id model catalog") }
+        } else if doc.get_field("data")? is .Some(raw_models) {
+            let models = raw_models
+            while models.next_elem()? is .Some(item) {
+                let slug = item.field("id")?.as_str()?
+                let canonical = selected_model("$provider_id/$slug", THINKING, true) catch { Error { .. } => continue }
+                lines.push("$canonical\n")
+            }
+        } else if provider_id == "openai" && doc.get_field("models")? is .Some(raw_models) {
+            let models = raw_models
+            while models.next_elem()? is .Some(item) {
+                if item.field("visibility")?.as_str()? != "list" { continue }
+                let slug = item.field("slug")?.as_str()?
+                let canonical = selected_model("openai/$slug", THINKING, true) catch { Error { .. } => continue }
+                lines.push("$canonical\n")
+            }
+        } else {
+            fail invalid("malformed $provider_id model catalog")
+        }
+        move lines
+    } catch {
+        std.json.Bad { .. } => fail invalid("malformed $provider_id model catalog"),
+        _ => ?,
+    }
+}

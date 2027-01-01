@@ -20,12 +20,17 @@ DEFAULT = "default"
 def _models():
     # Zed only restores a saved model if it's listed in the session/new response.
     try:
-        result = subprocess.run([EULER, "models"], stdin=subprocess.DEVNULL,
+        provider, sep, _ = os.environ.get("EULER_MODEL", "").strip().partition("/")
+        args = [EULER, "models"]
+        if sep and provider:
+            args.append(provider)
+        result = subprocess.run(args, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 timeout=3, check=True, encoding="ascii")
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return ()
-    return tuple(dict.fromkeys(result.stdout.split()))
+    # Use the same OpenAI IDs as saved sessions and the bare ChatGPT catalog.
+    return tuple(dict.fromkeys(model.removeprefix("openai/") for model in result.stdout.split()))
 
 
 class SessionConfig:

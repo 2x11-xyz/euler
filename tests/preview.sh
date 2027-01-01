@@ -14,8 +14,8 @@ work=$(mktemp -d "$out/preview.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work"/{examples,integrations,tests,target}
 cp integrations/*.py "$work/integrations/"
-cp package.blood package.lock "$work/"
-cp -R src "$work/"
+cp package.blood workspace.blood package.lock "$work/"
+cp -R src packages "$work/"
 cp examples/{visits.json,visits.jsonl,visits-policy.json,triage.json} "$work/examples/"
 cp tests/*.blood tests/*.py "$work/tests/"
 cd "$work"
@@ -25,7 +25,7 @@ blood lint
 blood test
 blood build -o ./euler
 blood build fixture.main -o target/test-host
-for test in visits durability rpc coding turns inline_finish work stops stream classify delegation context replacements batch acp_agent acp_history low_friction; do
+for test in visits durability rpc coding turns inline_finish work stops stream classify delegation context replacements batch acp_agent acp_history low_friction multi_provider; do
     python3 "tests/$test.py"
 done
 

@@ -1,0 +1,156 @@
+namespace euler_core
+
+// Only authentication and single-purpose invocations get network access.
+// A worker is this same executable, not a shell command or an agent runtime.
+pub const SELF: str = "/proc/self/exe"
+
+priv const LOGIN_REQUIRED: str = "Sign in with ChatGPT (run euler login), set OPENAI_API_KEY, or configure another provider (run euler providers)"
+
+priv fn has_auth() -> bool needs { std.sys.Env, std.sys.Fs } {
+    interactive_ready()
+}
+
+priv fn oauth_failure(body: str) -> jsonrpc.RpcError {
+    let code = try {
+        let docs = std.json.Cursor.new(body)
+        let .Some(doc) = docs.next_doc()? else { return invalid("empty authorization response") }
+        let error = doc.field("error")?
+        error.as_str() catch { std.json.Bad { .. } => error.field("code")?.as_str()? }
+    } catch { std.json.Bad { .. } => return invalid("invalid authorization error response") }
+    if code == "invalid_client" { return invalid("invalid_client") }
+    if code == "invalid_grant" || code == "invalid_refresh_token" || code == "token_expired" ||
+        code == "refresh_token_expired" || code == "refresh_token_invalidated" || code == "refresh_token_reused" {
+        return invalid("invalid_grant")
+    }
+    invalid("ChatGPT authorization request refused")
+}
+
+priv fn auth_http(url: str, form: str) -> str
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jsonrpc.RpcError } {
+    try {
+        let req = if form.is_empty() { http.ClientRequest.get(url) } else {
+            http.ClientRequest.post(url).with_text_body(form).with_header("Content-Type", "application/x-www-form-urlencoded")?
+        }
+        let stream = http.HttpStream.open(req.with_timeout(.{ total_ms: 15_000 }), .{ max_body_bytes: .Some(MAX_FRAME) })?
+        defer http.HttpStream.close(move stream)
+        let status = stream.status()
+        let body = stream.read_all_text()?
+        if status != 200 { fail oauth_failure(body) }
+        body
+    } catch {
+        http.InvalidHeader.EmptyName => fail invalid("invalid OAuth header"),
+        http.InvalidHeader.EmptyBearerToken => fail invalid("invalid OAuth header"),
+        http.InvalidHeader.BadNameByte { .. } => fail invalid("invalid OAuth header"),
+        http.InvalidHeader.BadValueByte { .. } => fail invalid("invalid OAuth header"),
+        http.ClientError.Request { .. } => fail invalid("cannot connect to ChatGPT authorization service"),
+        http.ClientError.Response { .. } => fail invalid("cannot read ChatGPT authorization response"),
+        _ => ?,
+    }
+}
+
+pub struct WorkerCall {
+    mode: str,
+    model_arg: str,
+    thinking: str,
+    override_url: str = "",
+    override_cfg: Option<http.StreamConfig> = .None,
+    fixture_token: Option<str> = .None,
+    fixture_alt_auth: bool = false,
+}
+
+pub fn run_provider_worker(call: WorkerCall) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
+    fails { std.sys.IoError } {
+    let data = std.sys.Stdio.read_all_bytes(MAX_FRAME) catch {
+        std.sys.IoError { .. } => return 48,
+    }
+    let prompt = data.to_str() catch { std.Malformed { .. } => return 48 }
+    let instructions = match call.mode {
+        "--live-code" => pinned_system(std.sys.Env.var("EULER_CODE_SYSTEM") ?? "") catch { jsonrpc.RpcError { .. } => return 48 },
+        "--live-responses" | "--live-delegate" => system_for(call.mode == "--live-delegate"),
+        _ => return 48,
+    }
+    let canonical = euler_ai.selected_model(call.model_arg, call.thinking) catch { euler_ai.Error { .. } => return 48 }
+    let (provider_id, model_id) = euler_ai.split_canonical_model(canonical) catch { euler_ai.Error { .. } => return 48 }
+    if provider_id == "openai" && call.model_arg != model_id && call.model_arg != canonical { return 48 }
+    if provider_id != "openai" && call.model_arg != canonical { return 48 }
+    let .Some(info) = euler_ai.provider_info(provider_id) else { return 48 }
+    let token = ""
+    let alt_auth = false
+    if call.fixture_token is .Some(ftok) {
+        token = ftok.clone()
+        alt_auth = call.fixture_alt_auth
+    } else if info.id == "openai" {
+        token = match chat_session_status() {
+            .Inaccessible => return 50,
+            .Present => access_token() catch {
+                jsonrpc.RpcError { .. } => return 41,
+                std.sys.IoError { .. } => return 50,
+            },
+            .Absent => if euler_ai.api_token("OPENAI_API_KEY") is .Some(key) {
+                key
+            } else {
+                return 41
+            },
+        }
+    } else {
+        let (t, alt) = euler_ai.provider_token(info) catch { euler_ai.Error { .. } => return 41 }
+        token = move t
+        alt_auth = alt
+    }
+    let (url, cfg) = if !call.override_url.is_empty() {
+        (call.override_url.clone(), call.override_cfg ?? .{ allow_http: true, allow_private_ips: true })
+    } else {
+        euler_ai.provider_endpoint(info, model_id) catch { euler_ai.Error { .. } => return 48 }
+    }
+    let req = euler_ai.WirePrompt {
+        prompt: move prompt,
+        instructions: move instructions,
+        model_id: model_id.clone(),
+        thinking: call.thinking.clone(),
+        coding: call.mode == "--live-code",
+    }
+    let body = euler_ai.build_worker_body(info, req) catch {
+        std.json.Bad { .. } => return 48,
+        euler_ai.Error { .. } => return 48,
+    }
+    let session = if call.mode == "--live-code" { std.sys.Env.var("EULER_CODE_SESSION") ?? "" } else { "" }
+    let spec = euler_ai.TransmitSpec {
+        info, url, token, alt_auth, body, model_id, session, text_mode: false,
+    }
+    provide { euler_ai.Stdout } { euler_ai.transmit_provider(spec, move cfg)? }
+}
+
+pub fn network(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
+    fails { std.sys.IoError, jsonrpc.RpcError } {
+    if args.len() == 1 && args[0] == "logout" { return logout()? }
+    if args.len() == 1 && args[0] == "models" { return list_models()? }
+    if args.len() == 2 && args[0] == "models" { return list_provider_models(args[1])? }
+    if args.len() != 3 { return 48 }
+    if args[0] == "--live-classifier" {
+        let data = std.sys.Stdio.read_all_bytes(MAX_FRAME) catch {
+            std.sys.IoError { .. } => return 48,
+        }
+        let prompt = data.to_str() catch { std.Malformed { .. } => return 48 }
+        let (url, _) = classifier_route(args[1])?
+        if args[2] != url { return 48 }
+        let .Some(token) = euler_ai.api_token("EULER_TOKEN") else { return 41 }
+        return provide { euler_ai.Stdout } { euler_ai.transmit(url, token, prompt, .Classifier)? }
+    }
+    run_provider_worker(WorkerCall { mode: args[0].clone(), model_arg: args[1].clone(), thinking: args[2].clone() })?
+}
+
+priv fn worker_failure(id: u64, code: u8) -> jsonrpc.RpcError {
+    if code == 41 { return stop_error("authorization", "provider authorization failed; check euler login or your provider API key") }
+    if code == 48 { return stop_error("preflight_error", "invalid provider worker input") }
+    if code == 50 { return stop_error("preflight_error", CHAT_PERMS_ERROR.clone()) }
+    if code == 51 { return stop_error("connection", "cannot connect to provider endpoint; verify the server is running and reachable") }
+    if code == 47 { return stop_error("client_rejected", "provider plan or policy does not allow this request") }
+    if code == 42 { return stop_error("usage_limit", "provider rate or usage limit reached") }
+    if code == 43 { return stop_error("client_rejected", "provider rejected request; check model ID and account access") }
+    if code == 49 { return stop_error("provider_error", "provider server error; the call may have used quota") }
+    if code == 44 { return stop_error("framing_error", "invalid provider stream framing") }
+    if code == 45 || code == 46 { return stop_error("transport_error", "provider HTTP connection failed") }
+    stop_error("worker_exit", "provider call $id failed")
+}

@@ -1,0 +1,146 @@
+namespace euler_ai
+
+priv fn valid_openai_slug(slug: str) fails { Error } {
+    if !slug.starts_with("gpt-") || slug.len() <= 4 || slug.len() > 96 {
+        fail invalid("model must be a gpt- slug of 5 to 96 bytes, optionally prefixed with openai/")
+    }
+    check_sensitive(slug)?
+    let separator = false
+    for c in slug.chars() {
+        if c == 45 || c == 46 {
+            if separator { fail invalid("model cannot contain consecutive dots or dashes") }
+            separator = true
+        } else {
+            if !(c >= 97 && c <= 122 || c >= 48 && c <= 57) {
+                fail invalid("model may contain only lowercase ASCII letters, digits, dots and dashes")
+            }
+            separator = false
+        }
+    }
+    if separator { fail invalid("model cannot end with a dot or dash") }
+}
+
+priv fn valid_provider_slug(slug: str, allow_abs_path: bool = false) fails { Error } {
+    if slug.is_empty() || slug.len() > 128 {
+        fail invalid("model identifier must be 1 to 128 bytes")
+    }
+    if (!allow_abs_path && slug.starts_with("/")) || slug.ends_with("/") || slug.contains("//") || slug.contains("..") {
+        fail invalid("model identifier contains invalid path syntax")
+    }
+    check_sensitive(slug)?
+    for c in slug.chars() {
+        let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) ||
+            c == 45 || c == 46 || c == 95 || c == 58 || c == 47 || c == 64
+        if !ok {
+            fail invalid("model identifier may contain only ASCII letters, digits, '.', '-', '_', ':', '/', and '@'")
+        }
+    }
+}
+
+priv fn infer_provider(model: str) -> Option<str> {
+    if model.starts_with("gpt-") { return .Some("openai") }
+    if model.starts_with("claude-") { return .Some("anthropic") }
+    if model.starts_with("gemini-") { return .Some("google") }
+    if model.starts_with("grok-") { return .Some("xai") }
+    if model.starts_with("deepseek-") { return .Some("deepseek") }
+    if model.starts_with("mistral-") || model.starts_with("codestral-") || model.starts_with("devstral-") {
+        return .Some("mistral")
+    }
+    .None
+}
+
+pub fn decode_opt_model(raw: str, fallback: str) -> str fails { Error } {
+    if raw.is_empty() { return fallback.clone() }
+    std.json.decode<str>(raw) catch {
+        std.json.Bad { .. } => fail invalid("model must be a string"),
+    }
+}
+
+priv fn is_gemini_3_pro(slug: str) -> bool {
+    slug.starts_with("gemini-3-pro") || (slug.starts_with("gemini-3.") && slug.contains("-pro"))
+}
+
+priv fn is_gemini_pro_no_disable(slug: str) -> bool {
+    slug.starts_with("gemini-2.5-pro") || is_gemini_3_pro(slug)
+}
+
+pub fn selected_model(model: str, thinking: str, allow_none: bool = false) -> str fails { Error } {
+    let provider = ""
+    let slug = ""
+    if (try std.text.split_once(model, "/")) is .Ok(pair) {
+        if provider_info(pair.before).is_none() {
+            fail invalid("unsupported model provider '${pair.before}'; run euler providers")
+        }
+        provider = move pair.before
+        slug = move pair.after
+    } else if infer_provider(model) is .Some(inferred) {
+        provider = move inferred
+        slug = model.clone()
+    } else {
+        fail invalid("model must be PROVIDER/MODEL (run euler providers) or a known model slug")
+    }
+    let none_ok = allow_none || provider != "openai"
+    if thinking != "low" && thinking != "medium" && thinking != "high" && thinking != "xhigh" && !(none_ok && thinking == "none") {
+        if none_ok { fail invalid("thinking must be none, low, medium, high or xhigh") }
+        fail invalid("thinking must be low, medium, high or xhigh")
+    }
+    if provider == "openai" {
+        valid_openai_slug(slug)?
+    } else {
+        let allow_abs = is_local_provider(provider)
+        valid_provider_slug(slug, allow_abs)?
+    }
+    if provider == "google" && thinking == "none" && is_gemini_pro_no_disable(slug) {
+        fail invalid("google/$slug does not support thinking=none; use low, medium, high, or xhigh")
+    }
+    "$provider/$slug"
+}
+
+test "model selection canonicalizes OpenAI slugs and accepts supported efforts" {
+    assert selected_model(RESPONSE_MODEL, THINKING)? == MODEL
+    for effort in ["low", "medium", "high", "xhigh"] {
+        assert selected_model("gpt-5.2-mini", effort)? == "openai/gpt-5.2-mini"
+        assert selected_model("openai/gpt-5.2-mini", effort)? == "openai/gpt-5.2-mini"
+    }
+}
+
+test "model selection supports multi-provider and local slugs" {
+    assert selected_model("claude-sonnet-4-6", "high")? == "anthropic/claude-sonnet-4-6"
+    assert selected_model("anthropic/claude-opus-4-6", "none")? == "anthropic/claude-opus-4-6"
+    assert selected_model("gemini-2.5-pro", "medium")? == "google/gemini-2.5-pro"
+    assert selected_model("google/gemini-3-pro", "high")? == "google/gemini-3-pro"
+    assert selected_model("groq/llama-3.3-70b-versatile", "none")? == "groq/llama-3.3-70b-versatile"
+    assert selected_model("grok-3", "low")? == "xai/grok-3"
+    assert selected_model("deepseek-reasoner", "high")? == "deepseek/deepseek-reasoner"
+    assert selected_model("devstral-medium-latest", "none")? == "mistral/devstral-medium-latest"
+    assert selected_model("cerebras/llama-3.3-70b", "none")? == "cerebras/llama-3.3-70b"
+    assert selected_model("fireworks/accounts/fireworks/models/deepseek-v3", "none")? == "fireworks/accounts/fireworks/models/deepseek-v3"
+    assert selected_model("together/Qwen/Qwen2.5-Coder-32B-Instruct", "none")? == "together/Qwen/Qwen2.5-Coder-32B-Instruct"
+    assert selected_model("openrouter/deepseek/deepseek-r1:free", "high")? == "openrouter/deepseek/deepseek-r1:free"
+    assert selected_model("opencode-go/deepseek-v4-pro", "high")? == "opencode-go/deepseek-v4-pro"
+    assert selected_model("llama.cpp/qwen3-coder-30b-a3b", "none")? == "llama.cpp/qwen3-coder-30b-a3b"
+    assert selected_model("ollama/qwen2.5-coder:7b", "none")? == "ollama/qwen2.5-coder:7b"
+    assert selected_model("openai-compatible/local-model@v1", "none")? == "openai-compatible/local-model@v1"
+}
+
+test "model selection rejects foreign, malformed and sensitive slugs and unsupported efforts" {
+    let prefix = "proj-"
+    for model in ["", "openai/", "other/gpt-5", "openai/openai/gpt-5", "o3", "gpt-", "gpt-.5", "gpt--5",
+        "gpt-5..2", "gpt-5.-mini", "gpt-5-", "gpt-5.", "gpt-5/A", "gpt-A", "gpt-é", "gpt-5_mini",
+        " gpt-5", "gpt-5 ", "gpt-sk-${prefix}canary",
+        "anthropic/", "google/../v1", "openrouter/a//b", "ollama/bad?x=1", "llama.cpp/has space",
+        "groq/sk-${prefix}canary"] {
+        assert (try selected_model(model, THINKING)).is_err()
+    }
+    for effort in ["", "auto", "HIGH", "high ", "none"] {
+        assert (try selected_model(RESPONSE_MODEL, effort)).is_err()
+    }
+}
+
+test "model selection bounds the bare slug rather than the provider prefix" {
+    let part = "abcdefghijklmnopqrstuvw"
+    let slug = "gpt-$part$part$part$part"
+    assert slug.len() == 96
+    assert selected_model("openai/$slug", THINKING)? == "openai/$slug"
+    assert (try selected_model("${slug}a", THINKING)).is_err()
+}
