@@ -5,7 +5,7 @@ namespace euler_core
 priv const MAX_WORKERS: u64 = 128
 // Leave room for the parent's own evidence when revising a full-width synthesis.
 priv const MAX_INPUTS: u64 = MAX_WORKERS * 2
-priv const MAX_TEXT: u64 = 16_384
+pub const MAX_TEXT: u64 = 16_384
 priv const MAX_ENTRIES: u64 = 8192
 
 // A journal is one run. Agent 0 synthesizes the terminal findings of workers 1..N.

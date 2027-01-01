@@ -1,0 +1,16 @@
+namespace euler
+
+test "distinguish subcommands, literal prompts and continued sessions" {
+    assert command(["verify", "run.jsonl", "--decisions"]) is .Some(.Verify { decisions: true, .. })
+    assert command(["-p", "verify"]) is .Some(.Code(c)) && c.prompt == "verify"
+    assert command(["--", "-c"]) is .Some(.Code(c)) && c.prompt == "-c"
+    assert command(["-c", "--json", "resume"]) is .Some(.Continue { prompt: "resume", json: true })
+    assert command(["--max-calls", "0001", "test"]) is .Some(.Code(c)) && c.max_calls == .Some(1)
+    for n in ["0", "101", "+1", "-1", "1_0", "00000000001"] {
+        assert command(["--max-calls", n.clone()]).is_none()
+    }
+    assert command(["--continue", "--model", "gpt-6.3-astra"]).is_none()
+    assert command(["--model", "a", "-m", "b"]).is_none()
+    assert command(["resume", "run", "next", "--retry-uncertain"]).is_none()
+    assert command(["resume", "run", "--retry-uncertain", "next"]).is_none()
+}

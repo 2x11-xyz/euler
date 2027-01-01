@@ -38,9 +38,11 @@ The workspace builds one executable. No daemon or separate package installation 
 
 - [`packages/euler-ai`](../packages/euler-ai) (`euler_ai`) depends only on Blood's `http` package. Use `selected_model`, `provider_info` and `catalog` for discovery. `generate` takes a `TextRequest` with a plain model ID, a token and a caller-provided `Output` service for [stream events](clients.md#stream-one-text-reply). `Stdout` is one implementation. It does not load a ChatGPT session, run tools or access a journal.
 - [`packages/euler-core`](../packages/euler-core) (`euler_core`) adds agent runs, tool execution, authentication, replay and recovery. `Session.new()` supports in-memory manual JSON-RPC requests, `entry(id)` and replay without host services. The embedding application owns durability. See [the consumer test](../tests/embedded.blood).
-- The root `euler` application grants native services and dispatches the CLI or an isolated worker. `fixture.main` is a separate test executable.
+- The root `euler` application parses arguments, handles terminal input and supplies native services. Both `euler.main` and the separate `fixture.main` test host use the same parser and `Interaction` implementation. `euler_core.run_command` takes a typed `Command` instead of raw arguments; the core retains journal locks, approval tokens and recovery. Offline replay needs no network services.
 
 To consume a package in another Blood 0.0.30 workspace, include its directory as a member (include both siblings for core) and use the corresponding `Dep` in [package.blood](../package.blood). Copy the HTTP grants from [workspace.blood](../workspace.blood). For AI alone, with no direct `tls` dependency, add `Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }`. Run `blood pkg lock`. The capability ceilings include `http`'s transitive requirements; a pure call does not require providing those services.
+
+The Chat Completions, Anthropic and Gemini adapters live in `completions.blood`, `anthropic.blood` and `gemini.blood` in `packages/euler-ai/src/`. They emit Responses-shaped events across the worker pipe. Keeping this boundary lets the supervisor retain usage before a late failure and validate output independently of the worker. Direct text streaming bypasses that translation.
 
 ## Offline process tests
 

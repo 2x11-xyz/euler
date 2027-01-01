@@ -1,9 +1,9 @@
 namespace euler
 
 // Only this test entrypoint resolves the deterministic wire fixture on PATH.
-priv fn fixture_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.os.Libc, euler_core.Metadata, euler_core.TerminalInput } fails { std.sys.IoError } {
+priv fn fixture_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.os.Libc, euler_core.Metadata, euler_core.Interaction } fails { std.sys.IoError } {
     let args = std.os.args()
-    euler_core.cli("responses", args)?
+    cli("responses", args)?
 }
 
 priv fn fixture_tokens_only() -> bool needs { std.sys.Env } {
@@ -69,5 +69,5 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
         return provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
             std.sys.TlsRoots.Live, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, http.tls.Live } { euler.fixture_wire(args)? }
     }
-    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Live, std.sys.Poll.Live, std.os.Libc, euler_core.Metadata, euler_core.TerminalInput } { euler.fixture_cli()? }
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Live, std.sys.Poll.Live, std.os.Libc, euler_core.Metadata, euler.TerminalInput, euler.Terminal } { euler.fixture_cli()? }
 }

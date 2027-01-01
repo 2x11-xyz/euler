@@ -55,7 +55,7 @@ priv fn recovery_ready(log: Ledger, retry: bool, grant: str = "--retry-uncertain
 }
 
 priv fn resume(path: str, retry: bool, program: str, follow: str, json_out: bool = false) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, Metadata, TerminalInput }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, Metadata, Interaction }
     fails { std.sys.IoError, jsonrpc.RpcError } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteNoFollow, 384)?
     defer std.sys.Fs.close_quiet(move fd)

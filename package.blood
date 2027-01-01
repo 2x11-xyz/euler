@@ -2,7 +2,7 @@ Package {
     name: "euler"
     version: "0.1.0-alpha.3"
     entry: "euler.main"
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["tcflush"] }
     deps: [
         Dep { name: "euler_ai", source: .Path { path: "packages/euler-ai" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "euler_core", source: .Path { path: "packages/euler-core" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
