@@ -4,13 +4,13 @@ Run coding tasks from Python, connect an editor, or build your own client.
 
 | Interface | What you need | Authentication |
 | --- | --- | --- |
-| [Python](#run-coding-tasks-from-python), [Zed](#connect-an-acp-editor), [Herdr](#herdr) | [Source checkout with a built binary](development.md#build-from-source) | `./euler login` |
-| [Coding RPC](#coding-rpc), [research RPC](research.md#research-rpc) | Binary only | `./euler login` for live calls |
+| [Python](#run-coding-tasks-from-python), [Zed](#connect-an-acp-editor), [Herdr](#herdr) | [Source checkout with a built binary](development.md#build-from-source) | `./euler login` or `OPENAI_API_KEY` |
+| [Coding RPC](#coding-rpc), [research RPC](research.md#research-rpc) | Binary only | `./euler login` or `OPENAI_API_KEY` for live calls |
 | [Text streaming](#stream-one-text-reply) | Binary only | `OPENAI_API_KEY` |
 
 ## Run coding tasks from Python
 
-Run this with Python 3.10+ in a trusted checkout, or put the Euler checkout on `PYTHONPATH` and run from your project. Each task uses your ChatGPT quota and sends selected project context to OpenAI.
+Run this with Python 3.10+ in a trusted checkout, or put the Euler checkout on `PYTHONPATH` and run from your project. Each task sends selected project context to OpenAI using your ChatGPT session when signed in (`./euler login`), or falls back to `OPENAI_API_KEY` inherited from your environment if not signed in. Unset `OPENAI_API_KEY` in the caller environment if you want to prevent API-key billing.
 
 ```python
 from integrations import euler

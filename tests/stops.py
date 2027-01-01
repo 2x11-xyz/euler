@@ -68,7 +68,7 @@ sys.exit({code})
 
 def provider_stages():
     for code, reason in [(44, 'framing_error'), (45, 'transport_error'),
-                         (46, 'transport_error'), (48, 'validation_error')]:
+                         (46, 'transport_error')]:
         with tempfile.TemporaryDirectory() as tmp:
             provider_stop(Path(tmp), reason, code=code)
 
@@ -99,20 +99,25 @@ def provider_stages():
 
 
 def rejected_usage(root):
+    # Invalid model action self-corrects in-budget: records Invalid with usage,
+    # feeds error back to model history, never leaks canaries, and completes without --retry-uncertain.
     setup(root, dict(DONE, extra='private-canary'))
     script = root / 'responses'
     usage = dict(input_tokens=17, input_tokens_details=dict(cached_tokens=5), output_tokens=4)
     script.write_text(script.read_text().replace('output=[trace,msg]', f'output=[trace,msg], usage={usage!r}'))
     with server(root) as p:
         start(p)
-        lost = stopped(p, 'unknown')
-        assert lost['stop_reason'] == 'invalid_action'
+        done = stopped(p, 'complete')
+        assert done['attempts'] == 2 and done['answer'] == DONE['answer']
     data = (root / 'journal.jsonl').read_bytes()
-    assert b'private-canary' not in data and b'opaque-canary' not in data
-    assert json.loads(data.splitlines()[-1])['event']['Code']['0']['Stopped']['usage'] == usage
-    with server(root) as p:
-        call(p, 'resume', dict(token=lost['token']))
-        assert stopped(p, 'complete')['attempts'] == 2
+    assert b'private-canary' not in data
+    invalid_row = next(line for line in data.splitlines() if b'"Invalid"' in line)
+    assert b'opaque-canary' not in invalid_row
+    invalid_ev = json.loads(invalid_row)['event']['Code']['0']['Invalid']
+    assert invalid_ev['usage'] == usage
+    second_call = json.loads((root / 'calls').read_text().splitlines()[1])
+    assert any('invalid_action' in item for item in second_call['history'])
+    assert 'Invalid action:' in verify(root)
 
 
 def interruption(root, mode):
@@ -141,7 +146,7 @@ time.sleep(3)
 
 def legacy_capacity(root):
     # Fill a legacy journal to its last admissible Turn using actual native rows.
-    setup(root, dict(EDIT, on_success='Done'), DONE, dict(tool='run', argv=['/not-installed'], basis='Check'))
+    setup(root, dict(EDIT, on_success='Done'), DONE, dict(tool='run', argv=[sys.executable, '-c', 'import time; time.sleep(5)'], basis='Check'))
     with server(root) as p:
         start(p)
         call(p, 'approve', dict(token=stopped(p, 'approval')['token']))
@@ -163,6 +168,8 @@ def legacy_capacity(root):
         call(p, 'resume')
         pending = stopped(p, 'approval')
         call(p, 'approve', dict(token=pending['token']))
+        p.kill()
+    with server(root) as p:
         lost = stopped(p, 'unknown')
         assert lost['cursor'] == 8192 - 4 * 19 - 1 and 'stop_reason' not in lost
         call(p, 'resolve', dict(token=lost['token'], output='Inspected'))
@@ -185,16 +192,13 @@ def command(root, action, ask):
 
 
 def spawn_failure(root, ask):
+    # A command that never launched has zero workspace side effects and returns a normal Result.
     action = dict(tool='run', argv=['/not-an-installed-command'], basis='Check the command')
     with command(root, action, ask) as p:
-        lost = stopped(p, 'unknown')
-        assert lost['stop_reason'] == 'command_failed'
-    with server(root) as p:
-        call(p, 'resume', error='unknown tool')
-        call(p, 'resolve', dict(token=lost['token'], output='Inspected; nothing changed'))
-        stopped(p, 'complete')
+        done = stopped(p, 'complete')
+        assert done['attempts'] == 2 and done['answer'] == DONE['answer']
     history = json.loads((root / 'calls').read_text().splitlines()[-1])['history']
-    assert history == [action, {'human_resolution': 'Inspected; nothing changed'}]
+    assert history[0] == action and 'command failed to launch' in history[1]['output']
 
 
 def bounded_result(root, expression, marker):
@@ -226,7 +230,7 @@ if __name__ == '__main__':
     provider_stages()
     with tempfile.TemporaryDirectory() as tmp:
         rejected_usage(Path(tmp))
-    for action, reason in [('fail', 'worker_exit'), (dict(DONE, extra='private-canary'), 'invalid_action')]:
+    for action, reason in [('fail', 'worker_exit')]:
         with tempfile.TemporaryDirectory() as tmp:
             failure(Path(tmp), action, reason)
     for mode in ('cancel', 'signal', 'eof', 'kill'):
@@ -234,7 +238,7 @@ if __name__ == '__main__':
             interruption(Path(tmp), mode)
     for expression, marker in [('chr(10)*12287', '[truncated]'), ('chr(1)*4095', '[truncated]'),
                                ('chr(34)*12285', '[truncated]'), ("'Bear'+'er example'", 'withheld'),
-                               ("'x'*16360 + chr(34) + 'gh'+'p_' + chr(34) + 'x'*50", 'withheld')]:
+                               ("'x'*2043 + chr(34) + 'gh'+'p_' + chr(34) + 'x'*20000", 'withheld')]:
         with tempfile.TemporaryDirectory() as tmp:
             bounded_result(Path(tmp), expression, marker)
     for case in (spawn_failure, noisy_command):

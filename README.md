@@ -11,30 +11,31 @@ explanations the agents ruled out along the way.
 
 ## Getting started
 
-This alpha ships one prebuilt binary, for **Linux ARM64** (glibc 2.36+).
-[Download Euler v0.1.0-alpha.2](https://github.com/2x11-xyz/euler/releases/tag/v0.1.0-alpha.2) and extract the archive.
+**Build from source (`v0.1.0-alpha.3`, recommended for the workflow below):** with Blood 0.0.26 and Clang 16+ on Linux,
+run `blood build -o ./euler` in the checkout ([build instructions](docs/development.md#build-from-source)).
+Linux ARM64 is tested; Linux x86-64 builds are experimental.
 
-Prefer to [build from source](docs/development.md#build-from-source)? With Blood 0.0.26 and Clang 16+ on Linux,
-run `blood build -o ./euler` in the checkout. Linux x86-64 builds are experimental.
+> **Prebuilt binary notice:** The latest published GitHub release archive is currently
+> [v0.1.0-alpha.2](https://github.com/2x11-xyz/euler/releases/tag/v0.1.0-alpha.2) (Linux ARM64, glibc 2.36+), which
+> **predates** `OPENAI_API_KEY` coding auth, `-c`/`--continue`, plain-text redirected stdout, and the `EULER_EXEC`
+> sandbox wrapper hook. Do **not** rely on `EULER_EXEC` with `v0.1.0-alpha.2`; build from this checkout until
+> `v0.1.0-alpha.3` is published.
 
-From the extracted folder or the checkout, sign in with ChatGPT:
+From the checkout, sign in with ChatGPT (or export `OPENAI_API_KEY`):
 
 ```sh
 ./euler login
 ```
 
-From a trusted project directory, start Euler using the path to the binary:
+From a trusted project directory, run a headless task or start an interactive session:
 
 ```sh
-/path/to/euler
+/path/to/euler "Find out why the build is failing, fix it, and show me how you verified the fix."
+/path/to/euler -c "Add a regression test for that fix."
 ```
 
-Euler can edit files and run commands as you, without a sandbox.
-Prompts and selected context go to OpenAI and use your ChatGPT quota.
-
-Give it a task, for example:
-
-> Find out why the build is failing, fix it, and show me how you verified the fix.
+Euler prints plain text to stdout (`--json` for JSON), reads piped stdin prompts, edits files and runs commands as you without a sandbox (set `EULER_EXEC="..."` to wrap commands in a sandbox like `bwrap`, or `EULER_ASK=1` to confirm each action).
+Prompts and selected context go to OpenAI and use your ChatGPT quota or `OPENAI_API_KEY`.
 
 ## Documentation
 

@@ -33,6 +33,8 @@ class Session:
         if self.journal is not None and (not self.journal.is_file() or self.journal.is_symlink()):
             raise ValueError("Expected an existing regular journal")
         self._id = 0
+        self._poisoned = False
+        self._stderr = None
 
     def __enter__(self):
         fresh = self.journal is None
@@ -42,19 +44,43 @@ class Session:
             fd, path = tempfile.mkstemp(dir=runs, suffix=".jsonl")
             os.close(fd)
             self.journal = Path(path).absolute()
+        self._stderr = tempfile.TemporaryFile()
         try:
             self._proc = subprocess.Popen(
                 [EULER, "rpc", self.journal, "--code"], cwd=self._cwd,
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._stderr,
                 start_new_session=True,
             )
         except OSError:
+            self._stderr.close()
+            self._stderr = None
             if fresh:
                 self.journal.unlink(missing_ok=True)
                 self.journal = None
             raise
         self.pid = self._proc.pid
         return self
+
+    def _stderr_tail(self):
+        if self._stderr is None:
+            return ""
+        try:
+            self._stderr.seek(0, os.SEEK_END)
+            size = self._stderr.tell()
+            self._stderr.seek(max(0, size - 4096))
+            raw = self._stderr.read(4096)
+            return raw.decode("utf-8", errors="replace").strip()[-512:]
+        except OSError:
+            return ""
+
+    def _poison(self):
+        self._poisoned = True
+        proc = getattr(self, "_proc", None)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
 
     def _reply(self):
         # One outstanding request. Bound partial replies as well as silence.
@@ -67,38 +93,56 @@ class Session:
         while not data.endswith(b"\n"):
             left = deadline - time.monotonic()
             if left <= 0 or not poll.poll(left * 1000):
+                self._poison()
                 raise TimeoutError("No response from Euler RPC")
             chunk = os.read(self._proc.stdout.fileno(), 65536)
             if not chunk:
-                raise RuntimeError("Unexpected EOF from Euler RPC")
+                self._poison()
+                detail = self._stderr_tail()
+                msg = f"Unexpected EOF from Euler RPC: {detail}" if detail else "Unexpected EOF from Euler RPC"
+                raise RuntimeError(msg)
             data.extend(chunk)
             if len(data) > 2 * 1024 * 1024:
+                self._poison()
                 raise RuntimeError("Oversized Euler reply")
-        return json.loads(data)
+        try:
+            return json.loads(data)
+        except ValueError as exc:
+            self._poison()
+            raise RuntimeError("Malformed JSON from Euler RPC") from exc
 
     def _check_deadline(self):
         if self._deadline is not None and time.monotonic() >= self._deadline:
             raise TimeoutError("Euler session timed out")
 
     def call(self, method, **params) -> dict:
+        if self._poisoned:
+            raise RuntimeError("Euler RPC session closed after transport error; reopen journal")
         self._check_deadline()
         self._id += 1
         request = {"jsonrpc": "2.0", "id": self._id, "method": method, "params": params}
-        self._proc.stdin.write(json.dumps(request).encode() + b"\n")
-        self._proc.stdin.flush()
+        try:
+            self._proc.stdin.write(json.dumps(request).encode() + b"\n")
+            self._proc.stdin.flush()
+        except OSError:
+            self._poison()
+            raise
         reply = self._reply()
         self._check_deadline()
         if (not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0" or
                 type(reply.get("id")) is not int or reply["id"] != self._id or
                 ("result" in reply) == ("error" in reply)):
+            self._poison()
             raise RuntimeError("Invalid Euler RPC envelope")
         if "error" in reply:
             error = reply["error"]
             if not isinstance(error, dict) or not isinstance(error.get("message"), str) or type(error.get("code")) is not int:
+                self._poison()
                 raise RuntimeError("Invalid Euler RPC error")
             raise Rejected(error["message"])
         result = reply["result"]
         if not isinstance(result, dict):
+            self._poison()
             raise RuntimeError("Invalid Euler RPC result")
         if method not in ("event", "results"):
             state = result.get("state")
@@ -108,6 +152,7 @@ class Session:
                     state == "checkpoint" and not (isinstance(result.get("token"), str) and result["token"]) or
                     state == "approval" and not (isinstance(result.get("proposal"), dict) and
                                                 isinstance(result.get("token"), str) and result["token"])):
+                self._poison()
                 raise RuntimeError("Invalid Euler status")
         return result
 
@@ -139,6 +184,9 @@ class Session:
                 proc.wait()
         finally:
             proc.stdout.close()
+            if self._stderr is not None:
+                self._stderr.close()
+                self._stderr = None
 
 
 def run(tasks, *, concurrency=1, model=None, thinking=None, cwd=None, approve=None, cancel=None):

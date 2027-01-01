@@ -138,6 +138,16 @@ def exercise(root):
     for status in (302, 401, 429, 500):
         with request(root, 'no retry', status) as (p, conn):
             assert p.wait(timeout=3) != 0 and not p.stdout.read()
+    # Trailing exact keepalive after response.completed succeeds; payload-bearing keepalive fails.
+    with request(root, 'trailing keepalive') as (p, conn):
+        conn.sendall(START + delta('ok') + end('ok') + b'data: {"type":"keepalive"}\n\n')
+        conn.shutdown(socket.SHUT_WR)
+        assert list(map(json.loads, p.stdout)) == [{'delta': 'ok'}, {'usage': USAGE}]
+        assert p.wait(timeout=3) == 0
+    with request(root, 'bad trailing keepalive') as (p, conn):
+        conn.sendall(START + delta('ok') + end('ok') + b'data: {"type":"keepalive","item_id":"m","output_index":0}\n\n')
+        conn.shutdown(socket.SHUT_WR)
+        assert p.wait(timeout=3) != 0
     assert not list(root.iterdir()), 'stateless runs must not create journals or workspace files'
 
 

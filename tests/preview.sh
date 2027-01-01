@@ -7,7 +7,7 @@ if [[ $(uname -sm) != 'Linux aarch64' ]]; then
     exit 1
 fi
 
-name=euler-v0.1.0-alpha.2-linux-arm64
+name=euler-v0.1.0-alpha.3-linux-arm64
 out=$PWD/target
 mkdir -p "$out"
 work=$(mktemp -d "$out/preview.XXXXXXXX")
@@ -20,10 +20,12 @@ cp examples/{visits.json,visits.jsonl,visits-policy.json,triage.json} "$work/exa
 cp tests/*.blood tests/*.py "$work/tests/"
 cd "$work"
 
+blood check
+blood lint
 blood test
 blood build -o ./euler
 blood build fixture.main -o target/test-host
-for test in visits durability rpc coding turns inline_finish work stops stream classify delegation context replacements batch acp_agent acp_history; do
+for test in visits durability rpc coding turns inline_finish work stops stream classify delegation context replacements batch acp_agent acp_history low_friction; do
     python3 "tests/$test.py"
 done
 
@@ -36,7 +38,7 @@ sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
 mkdir unpack
 tar -xzf "$name.tar.gz" -C unpack
 cd "unpack/$name"
-test "$(env -i PATH='' ./euler --version)" = 'Euler v0.1.0-alpha.2'
+test "$(env -i PATH='' ./euler --version)" = 'Euler v0.1.0-alpha.3'
 welcome=$(env -i PATH='' ./euler)
 printf '%s\n' "$welcome"
 grep -Fq './euler verify examples/visits.jsonl' <<< "$welcome"

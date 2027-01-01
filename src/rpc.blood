@@ -57,6 +57,7 @@ priv fn manual(mut h: Ledger, req: jsonrpc.RequestView, mut out: jsonrpc.ResultW
     if req.method_eq("submit") {
         let p = req.decode_params<Plan>()?
         if p.provider.is_some() { fail invalid("use start with rpc JOURNAL.jsonl --live") }
+        if p.version.is_some() { fail invalid("version is set by Euler, not manual submit") }
         check_sensitive(p.key)?
         check_sensitive(p.goal)?
         for task in p.tasks { check_sensitive(task)? }
@@ -132,14 +133,47 @@ priv fn offline_rpc(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
     0
 }
 
+priv fn preserve_transport_stop(mut c: Control, fd: std.os.Fd, mut jobs: Vec<Job>, code: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError, jsonrpc.RpcError } {
+    if code && c.running {
+        capture_coding_settlement(mut c, mut jobs)
+        let reason = if jobs.is_empty() { "cancelled_before_launch" } else { "interrupted" }
+        persist_stop(mut c, fd, reason)?
+    }
+    if !code && !jobs.is_empty() { let _ = persist_settled_research(mut c.log, fd, mut jobs)? }
+}
+
+priv fn frame_is_start(doc: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if doc.get_field("method")? is .Some(m) { return m.as_str()? == "start" }
+    false
+}
+
+priv fn is_start_frame_raw(frame: [u8]) -> bool fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(frame)
+    if (frame_is_start(doc) catch { std.json.Bad { .. } => false }) { return true }
+    let arr = std.json.Cursor.new(frame)
+    while arr.next_elem()? is .Some(item) {
+        if (frame_is_start(item) catch { std.json.Bad { .. } => false }) { return true }
+    }
+    false
+}
+
+priv fn is_start_frame(frame: [u8]) -> bool {
+    is_start_frame_raw(frame) catch { std.json.Bad { .. } => false }
+}
+
 priv fn live_rpc(path: str, program: str, code: bool) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.os.Libc, Metadata }
     fails { std.sys.IoError, jsonrpc.RpcError } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 384)?
     defer std.sys.Fs.close_quiet(move fd)
-    let c = Control { log: restore(fd, path, true)?, live_key: .Some("euler-${std.sys.Clock.wall().ns}"),
+    if code { let _ = command_timeout_ns()? }
+    let jst = std.sys.Fs.stat_fd(fd)?
+    let restored = restore(fd, path, true)?
+    let c = Control { log: move restored, live_key: .Some("euler-${std.sys.Clock.wall().ns}"),
         classifier_keys: if code { [] } else { classifier_keys() }, code_root: if code { workspace_id()? } else { "" },
-        ask: code && ask_enabled()? }
+        ask: code && ask_enabled()?,
+        journal_id: .Some((jst.dev, jst.inode)) }
     if !c.log.entries.is_empty() && code != coding(c.log) { fail invalid("journal does not match RPC mode") }
     let st = std.sys.zero_stat()
     if (std.os.Libc.fstat(1, mut st) ?? -1) != 0 || (std.sys.stat_mode(st) & 0xf000) != 0x1000 {
@@ -160,43 +194,104 @@ priv fn live_rpc(path: str, program: str, code: bool) -> u8
     defer stop_all(move jobs)
     let events = Vec.new<std.sys.PollEvent>()
     let cmd: Option<std.sys.Command> = .None
+    let deferred: Option<jsonrpc.RpcError> = .None
     let chunk = std.bytes.Bytes.new()
     let pending = std.bytes.Bytes.new()
     let wait: u64 = 0
     loop {
         if std.sys.Signals.try_recv(signals)?.is_some() {
-            if code && c.running { persist_stop(mut c, fd, "interrupted")? }
+            if code && c.running {
+                capture_coding_settlement(mut c, mut jobs)
+                let reason = if jobs.is_empty() { "cancelled_before_launch" } else { "interrupted" }
+                persist_stop(mut c, fd, reason)?
+            }
+            if !code && !jobs.is_empty() { let _ = persist_settled_research(mut c.log, fd, mut jobs)? }
             return 0
         }
         // A partial request must not stall child pipes or their deadlines.
         let timeout: u64 = if c.running { 0 } else { 100_000_000 }
         if std.sys.Poll.wait(mut poll, mut events, .Some(timeout))? > 0 {
             if std.sys.Stdio.read_in(mut chunk)? == 0 {
-                if code && c.running { persist_stop(mut c, fd, "interrupted")? }
+                if code && c.running {
+                    capture_coding_settlement(mut c, mut jobs)
+                    let reason = if jobs.is_empty() { "cancelled_before_launch" } else { "interrupted" }
+                    persist_stop(mut c, fd, reason)?
+                }
+                if !code && !jobs.is_empty() { let _ = persist_settled_research(mut c.log, fd, mut jobs)? }
                 if !pending.is_empty() { fail invalid("unterminated line") }
                 return 0
             }
             feed(mut pending, chunk.view_of(), MAX_FRAME, { frame =>
-                c.authenticated = program != SELF || signed_in()
+                c.auth_error = auth_error_for(program)
+                if code && c.log.entries.is_empty() && is_start_frame(frame) {
+                    c.project_context = load_project_context()
+                }
+                let was_running = c.running
                 let reply = handle(mut c, fd, frame)?
-                if !c.running && !jobs.is_empty() { stop_all(std.mem.replace(mut jobs, Vec.new_linear<Job>())) }
-                live_reply(move reply)?
-            })?
+                if !c.log.entries.is_empty() { c.project_context = .None }
+                if !c.running {
+                    deferred = .None
+                    if code && was_running {
+                        let before = c.log.entries.len()
+                        capture_coding_settlement(mut c, mut jobs)
+                        let reason = if jobs.is_empty() { "cancelled_before_launch" } else { "cancelled" }
+                        persist_stop(mut c, fd, reason)?
+                        if !jobs.is_empty() { stop_all(std.mem.replace(mut jobs, Vec.new_linear<Job>())) }
+                        if c.log.entries.len() != before { reply = handle(mut c, fd, frame)? }
+                    } else if !jobs.is_empty() {
+                        let saved = if !code { persist_settled_research(mut c.log, fd, mut jobs)? } else { 0u64 }
+                        stop_all(std.mem.replace(mut jobs, Vec.new_linear<Job>()))
+                        if saved > 0 { reply = handle(mut c, fd, frame)? }
+                    }
+                }
+                live_reply(move reply) catch {
+                    std.sys.IoError { kind, path: io_path } => {
+                        preserve_transport_stop(mut c, fd, mut jobs, code)?
+                        fail std.sys.IoError { kind, path: io_path }
+                    },
+                    _ => ?,
+                }
+            }) catch {
+                jsonrpc.RpcError { code: ec, message, data } => {
+                    preserve_transport_stop(mut c, fd, mut jobs, code)?
+                    fail jsonrpc.RpcError { code: ec, message, data }
+                },
+                _ => ?,
+            }
             chunk.clear()
         }
-        if !c.running { continue }
+        if !c.running {
+            cmd = .None
+            deferred = .None
+            continue
+        }
         try {
-            if cmd.is_none() { cmd = .Some(provider_command(c.log, program)?) }
+            if cmd.is_none() {
+                cmd = .Some(provider_command(c.log, program) catch {
+                    jsonrpc.RpcError { code: ec, message, data } => {
+                        if code && c.running && jobs.is_empty() {
+                            let reason = if step(c.log)? is .Call { .. } { "preflight_error" } else { "cancelled_before_launch" }
+                            persist_stop(mut c, fd, reason)?
+                        }
+                        fail jsonrpc.RpcError { code: ec, message, data }
+                    },
+                })
+            }
             let .Some(ready) = cmd else { fail invalid("missing provider command") }
             if code {
                 advance_code(mut c, fd, mut jobs, ready, mut wait)?
                 continue
             }
-            if !advance(mut c.log, fd, mut jobs, ready, signals, mut wait, false)? { return 0 }
+            if !advance(mut c.log, fd, mut jobs, ready, signals, mut wait, false, mut deferred)? {
+                if !jobs.is_empty() { let _ = persist_settled_research(mut c.log, fd, mut jobs)? }
+                return 0
+            }
             if complete(c.log) { c.running = false }
         } catch {
             jsonrpc.RpcError { message, .. } => {
+                if !code && !jobs.is_empty() { let _ = persist_settled_research(mut c.log, fd, mut jobs)? }
                 stop_all(std.mem.replace(mut jobs, Vec.new_linear<Job>()))
+                deferred = .None
                 c.running = false
                 c.failure = .Some(move message)
             },

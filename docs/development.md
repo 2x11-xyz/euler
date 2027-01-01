@@ -60,7 +60,7 @@ blood build fixture.main -o target/test-host
 
 ### Live crash test (spends quota)
 
-Sign in with `./euler login` first. This version of the test uses your ChatGPT quota:
+Sign in with `./euler login` first. This version of the test strips `OPENAI_API_KEY` by default so it only spends your ChatGPT quota (pass `--api-key` to opt into API-key billing instead):
 
 ```sh
 python3 tests/durability.py --live
@@ -74,7 +74,7 @@ To package the release on Linux ARM64, you also need Python 3.10+, Bash, GNU `ta
 
 ```sh
 bash tests/preview.sh
-(cd target && sha256sum -c euler-v0.1.0-alpha.2-linux-arm64.tar.gz.sha256)
+(cd target && sha256sum -c euler-v0.1.0-alpha.3-linux-arm64.tar.gz.sha256)
 ```
 
 The script builds in a temporary directory, runs the Blood and offline process

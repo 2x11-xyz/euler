@@ -12,9 +12,11 @@ priv struct Assumptions {
 }
 
 @derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
 priv struct Utility { hold: f64 = 0.0, ship: f64, experiment: Option<f64> = .None, evsi: Option<f64> = .None }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct Receipt {
     model: str = "binary-utility-v1", journal_sha256: str, outcome: u64,
     assumptions: Assumptions, action: str, utility: Option<Utility>,

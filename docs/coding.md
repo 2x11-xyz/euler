@@ -4,29 +4,29 @@ Give Euler a task in a trusted project. It can read and edit files, run commands
 
 ## Run your first task
 
-[Sign in with ChatGPT](../README.md#getting-started), then switch to your project directory.
+[Sign in with ChatGPT](../README.md#getting-started) or set `OPENAI_API_KEY`, then switch to your project directory.
+If you are signed in with `./euler login`, that session takes precedence over `OPENAI_API_KEY` (run `./euler logout` to switch to an API key).
 Replace `/path/to/euler` with the absolute path to the binary.
-Your prompt, selected file contents and command output go to OpenAI and use your ChatGPT quota.
+Your prompt, selected file contents and command output go to OpenAI and use your ChatGPT quota or API key.
 
 ```sh
 /path/to/euler "Find the cause of the failing test, fix it, and verify the fix."
+echo "Summarize this repo" | /path/to/euler
+/path/to/euler -c "Add a regression test for that fix."
 ```
 
-Euler prints the journal path and its actions to stderr. The final answer goes to stdout, as a JSON string when redirected.
+Euler prints the journal path and its actions to stderr, and prints the final answer as plain text to stdout (pass `--json` for a JSON string). Use `-p`/`--print` for prompts that match a subcommand name or explicit stdin mode, `--` before prompts starting with `-`, `--max-calls N` (1–100) to raise the per-turn call budget, and `--journal PATH` (prefer a path outside the workspace) to choose the journal file explicitly. If `AGENTS.md` is present in the project root (up to 16 KiB UTF-8), Euler pins and loads it automatically (printing a note to stderr if skipped).
 
 To work interactively, run `/path/to/euler` without a task. Type a prompt and press Enter.
 After the answer, ask a follow-up or press Enter on an empty line to exit. Wait for each prompt; Euler discards queued input.
-Without a login or a terminal on all three streams, the bare command prints help instead.
+Without a login/API key or a terminal (and with empty stdin), the bare command prints help instead.
 
 ## Work with project files
 
-- **Reads:** Euler searches for literal matches and reads bounded file previews. It skips hidden paths, links and common secret files. These filters can miss sensitive data.
-- **Edits:** Euler creates a file or replaces exact matches in one file. It refuses changed, locked or read-only targets, replacements that change ownership, and files with ACLs or extended attributes.
-- **Commands run as you, without a sandbox.** Bare program names resolve in `/usr/bin`. Commands get a minimal environment, no interactive input and 60 seconds. Euler keeps a bounded preview of the output and records the exit status even when the preview is truncated.
-
-A successful edit can finish the task immediately. Ask for a test run if you want verification. Euler withholds the edit’s proposed answer if the write fails, is denied or has an unknown outcome.
-
-For optional review on alpha.2, start a new session with `EULER_ASK=1 /path/to/euler`. The alpha.1 download already uses this workflow. Type the displayed code to allow one edit or command, or press Enter to deny. Without a terminal, the run pauses at that step.
+- **Reads:** Euler searches for literal matches (skipping `.git`, `node_modules`, `target`, `__pycache__`, `dist`, `build`, and reporting any skipped files) and reads bounded file previews (`start_line` and `max_lines` page through larger files up to 4 MiB). Normal project files like `.github/`, `.gitignore`, `auth.py`, `session.py`, and ordinary `*.jsonl` data are readable; Euler journals and raw credential files (`.env*`, `*.pem`, `*.key`, `credentials.json`, `client_secret.json`, `tokens.json`, SSH keys) are skipped.
+- **Edits:** Euler creates a file (respecting standard permissions) or replaces exact matches in one file. It refuses changed, locked or read-only targets, replacements that change ownership or SELinux security labels, and files with POSIX ACLs or non-system extended attributes (matching SELinux labels and non-xattr filesystems work).
+- **Commands run as you, without a sandbox.** Bare program names resolve via your `PATH` (with developer toolchains and `HOME`/`TMPDIR` preserved, while API keys, tokens, and proxy vars are scrubbed). Commands get no interactive input and 180 seconds by default (`EULER_CMD_TIMEOUT` up to 600s). Euler keeps the head and tail of output so test failures at the end are preserved, and treats launch failures or terminated timeouts as normal tool results so the agent can self-correct.
+- **Optional add-on sandboxing / review:** Set `EULER_EXEC="bwrap ... --"` to wrap every command in an external sandbox or policy runner, or set `EULER_ASK=1` to confirm each edit and command interactively.
 
 ## Ask a follow-up
 
@@ -39,7 +39,8 @@ Continue a completed run from the same project directory using the journal path 
 Euler keeps the same model, reasoning effort, and journal, then prints the new answer.
 
 - Plain `/path/to/euler resume JOURNAL` prints the last completed answer without spending quota, or continues an unfinished turn.
-- Adding a new prompt requires a completed turn.
+- Adding a new prompt works after a completed turn, after call-budget exhaustion, or after cancelling an approval prompt.
+- Use `/path/to/euler -c ["Follow-up"]` to continue the latest journal in `~/.local/share/euler/runs/` for the current directory without copying paths.
 - The model sees previous prompts, answers, actions and observations, not tokens or provider traces. Earlier file contents may be stale.
 
 ## Choose a model
@@ -77,7 +78,7 @@ Resume only journals you trust. The original session settings stay in effect, in
 
 | Limit | Value | Behavior |
 | --- | --- | --- |
-| Model calls per prompt | 20 | Includes retries; reopening does not renew (`status` shows turn and lifetime calls) |
+| Model calls per prompt | 20 (up to 100 with `--max-calls`) | Includes retries; hitting the limit is continuable with a follow-up prompt (`status` shows turn and lifetime calls) |
 | Model request context | 256 KiB | Full record stays in the journal; larger requests keep the initial goal, current prompt, and newest complete actions with a gap marker |
 
 [Euler](../README.md) · [Integrations](clients.md) · [Research](research.md)

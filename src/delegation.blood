@@ -9,6 +9,7 @@ priv struct Delegation { policy: Option<Assumptions> = .None }
 priv struct Offer { target: str }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct Review { model: str = "binary-utility-v1", journal_sha256: str, action: str, utility: Option<Utility> }
 
 priv fn system_for(delegating: bool) -> str {

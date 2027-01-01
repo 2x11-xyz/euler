@@ -18,10 +18,10 @@ from pathlib import Path
 root = Path(__file__).parent
 args = sys.argv[1:]
 request = json.load(sys.stdin)
-expected = {'gpt-6-luna': 'openai-canary', 'jev-1.16.0': 'typesafe-canary'}.get(request['model'], 'console-canary')
+expected = {'gpt-6-luna': 'fixture:OPENAI_API_KEY', 'jev-1.16.0': 'fixture:TYPESAFE_API_KEY'}.get(request['model'], 'fixture:OPENCODE_API_KEY')
 assert os.environ['EULER_TOKEN'] == expected
 assert not {'OPENAI_API_KEY', 'OPENCODE_API_KEY', 'TYPESAFE_API_KEY', 'HTTPS_PROXY'} & os.environ.keys()
-assert 'canary' not in repr((args, request))
+assert 'canary' not in repr((args, request, dict(os.environ)))
 assert len(args) == 3 and args[0] == '--live-classifier'
 url = args[2]
 with (root/'sent').open('a') as out:

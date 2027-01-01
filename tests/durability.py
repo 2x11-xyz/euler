@@ -37,8 +37,13 @@ def interrupt(proc):
             os.waitpid(child, 0)
 
 
-def run(root, live):
-    env = os.environ if live else offline(root, 3, 4)
+def run(root, live, api_key=False):
+    if live:
+        env = dict(os.environ)
+        if not api_key:
+            env.pop('OPENAI_API_KEY', None)
+    else:
+        env = offline(root, 3, 4)
     binary = BIN if live else FIXTURE
     offline_env = dict(env, PATH='')
 
@@ -110,8 +115,9 @@ def run(root, live):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--live', action='store_true', help='use ChatGPT quota, including two uncertain retries')
+    parser.add_argument('--api-key', action='store_true', help='with --live, permit OPENAI_API_KEY billing instead of ChatGPT quota')
     args = parser.parse_args()
     if not __debug__ or ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
         raise RuntimeError('requires Linux and enabled assertions')
     with tempfile.TemporaryDirectory() as tmp:
-        run(Path(tmp), args.live)
+        run(Path(tmp), args.live, args.api_key)

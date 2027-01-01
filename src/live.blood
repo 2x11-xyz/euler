@@ -31,7 +31,12 @@ priv struct Job {
     prompt: str,
     sent: u64 = 0,
     started: u64,
+    timeout_ns: u64 = 0,
     pending: std.bytes.Bytes,
+    tail: std.bytes.Bytes = std.bytes.Bytes.new(),
+    omitted: u64 = 0,
+    sensitive: bool = false,
+    scan_carry: std.bytes.Bytes = std.bytes.Bytes.new(),
     stream: Stream,
 }
 
@@ -39,7 +44,44 @@ priv fn stop_all(move jobs: Vec<Job>) needs { std.sys.Process } {
     for job in move jobs { std.sys.IoChild.abort(move job.child) }
 }
 
-priv fn provider_command(log: Ledger, program: str) -> std.sys.Command needs { std.sys.Env } fails { jsonrpc.RpcError } {
+priv fn drain_job_stream(mut job: Job) {
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let n = job.child.read_stdout_within(mut chunk, 0) catch {
+            std.sys.IoError { .. } => break,
+        }
+        if n == 0 { break }
+        let stream = std.mem.replace(mut job.stream, Stream {})
+        let received: Result<(), jsonrpc.RpcError> = try feed_responses(mut job.pending, mut stream, chunk.view_of())
+        job.stream = move stream
+        if move received is .Err(_) { break }
+    }
+}
+
+priv fn persist_settled_research(mut log: Ledger, fd: std.os.Fd, mut jobs: Vec<Job>) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if log.entries.is_empty() || classifying(log) || log.entries[0].event is .Code(_) { return 0 }
+    let saved: u64 = 0
+    for i in 0..jobs.len() {
+        drain_job_stream(mut jobs[i])
+        if !jobs[i].stream.settled || jobs[i].stream.usage.is_none() || log.entries.len() >= MAX_ENTRIES { continue }
+        let id = jobs[i].id
+        let snap = snapshot(log, id) catch { jsonrpc.RpcError { .. } => continue }
+        let agent = snap.agent
+        if log.slots[agent].attempt is .Some(attempt) && log.slots[agent].failed_attempt != attempt {
+            let before = log.entries.len()
+            let _ = append(mut log, .Rejected { call_id: id, attempt, reason: "stream_error", usage: jobs[i].stream.usage.clone() }) catch {
+                jsonrpc.RpcError { .. } => continue,
+            }
+            persist(log, fd, before)?
+            saved += 1
+        }
+    }
+    saved
+}
+
+priv fn provider_command(log: Ledger, program: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } fails { jsonrpc.RpcError } {
     let cmd = std.sys.command(program)
     cmd.cwd = "/"
     let env = Vec.new<str>()
@@ -47,11 +89,17 @@ priv fn provider_command(log: Ledger, program: str) -> std.sys.Command needs { s
     if log.entries[0].event is .Classify(c) {
         let (url, name) = classifier_route(c.model)?
         let .Some(token) = api_token(name) else { fail invalid("classification requires $name") }
-        env.push("EULER_TOKEN=$token")
+        if program == SELF { env.push("EULER_TOKEN=$token") }
+        else { env.push("EULER_TOKEN=fixture:$name") }
         cmd.args = ["--live-classifier", c.model.clone(), move url]
         cmd.timeout_ns = 20_000_000_000
     } else {
         if std.sys.Env.var("HOME") is .Some(home) { env.push("HOME=$home") }
+        let session_state = chat_session_status()
+        if program == SELF && session_state == .Inaccessible {
+            fail stop_error("preflight_error", CHAT_PERMS_ERROR.clone())
+        }
+        if program == SELF && session_state == .Absent && api_token("OPENAI_API_KEY") is .Some(key) { env.push("OPENAI_API_KEY=$key") }
         if log.entries[0].event is .Code(.Begin { key, profile, .. }) {
             let session = std.enc.hex_32(std.crypto.sha256("euler:openai:code:session:v1\n$key"))
             env.push("EULER_CODE_SESSION=$session")
@@ -63,7 +111,7 @@ priv fn provider_command(log: Ledger, program: str) -> std.sys.Command needs { s
             let .Some(profile) = p.provider else { fail invalid("missing provider profile") }
             cmd.args = worker_args(if p.delegate.is_some() { "--live-delegate" } else { "--live-responses" }, profile)?
         }
-        cmd.timeout_ns = 180_000_000_000
+        cmd.timeout_ns = 600_000_000_000
     }
     cmd.env = .Some(move env)
     cmd
@@ -81,12 +129,12 @@ priv fn complete(log: Ledger) -> bool {
 
 priv fn launch(mut jobs: Vec<Job>, cmd: std.sys.Command, id: u64, move prompt: str)
     needs { std.sys.Process, std.sys.Clock } fails { jsonrpc.RpcError } {
-    if prompt.len() > MAX_FRAME { fail invalid("provider input too large") }
+    if prompt.len() > MAX_FRAME { fail stop_error("preflight_error", "provider input too large") }
     let stream = Stream {}
     if cmd.args[0] != "--live-classifier" { stream.expected = cmd.args[1].clone() }
     let pipes = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(cmd, pipes) catch {
-        std.sys.IoError { .. } => fail stop_error("worker_exit", "cannot start provider worker"),
+        std.sys.IoError { .. } => fail stop_error("preflight_error", "cannot start provider worker"),
     }
     jobs.push_linear(Job { id, child, prompt, started: std.sys.Clock.now(), pending: std.bytes.Bytes.new(), stream })
 }
@@ -102,48 +150,110 @@ priv fn send_prompt(mut job: Job) needs { std.sys.Process } fails { jsonrpc.RpcE
     if job.sent == bytes.len() { job.child.close_stdin() }
 }
 
+priv enum Collected {
+    Idle,
+    Done { id: u64, pending: std.bytes.Bytes, stream: Stream },
+    Rejected { id: u64, reason: str, message: str },
+    Failed { id: u64, err: jsonrpc.RpcError, usage: Option<Usage>, fatal: bool },
+}
+
 // Return to the supervisor even when every worker is silent.
 priv fn collect(mut jobs: Vec<Job>, timeout: u64, mut wait: u64, classifier: bool)
-    -> Option<(u64, std.bytes.Bytes, Stream)> needs { std.sys.Process, std.sys.Clock }
+    -> Collected needs { std.sys.Process, std.sys.Clock }
     fails { std.sys.IoError, jsonrpc.RpcError } {
     let chunk = std.bytes.Bytes.new()
     let drained = false
     for i in 0..jobs.len() {
         let id = jobs[i].id
-        if std.sys.Clock.now() - jobs[i].started >= timeout { fail stop_error("timeout", "provider call $id timed out") }
+        if std.sys.Clock.now() - jobs[i].started >= timeout {
+            let err = stop_error("timeout", "provider call $id timed out")
+            if !classifier { drain_job_stream(mut jobs[i]) }
+            if !classifier && jobs[i].stream.settled && jobs[i].stream.usage.is_some() {
+                let job = jobs.remove(i) catch { std.NotFound {} => fail invalid("missing provider job") }
+                let usage = job.stream.usage.clone()
+                std.sys.IoChild.abort(move job.child)
+                return .Failed { id, err, usage, fatal: true }
+            }
+            fail err
+        }
         send_prompt(mut jobs[i])?
         let n = jobs[i].child.read_stdout_within(mut chunk, wait) catch {
             std.sys.IoError { kind: .TimedOut, .. } => continue,
             _ => ?,
         }
         if n == 0 {
-            if jobs[i].sent != jobs[i].prompt.len() { fail stop_error("worker_exit", "provider exited before reading request") }
+            if jobs[i].sent != jobs[i].prompt.len() {
+                let err = stop_error("worker_exit", "provider exited before reading request")
+                if !classifier { drain_job_stream(mut jobs[i]) }
+                if !classifier && jobs[i].stream.settled && jobs[i].stream.usage.is_some() {
+                    let job = jobs.remove(i) catch { std.NotFound {} => fail invalid("missing provider job") }
+                    let usage = job.stream.usage.clone()
+                    std.sys.IoChild.abort(move job.child)
+                    return .Failed { id, err, usage, fatal: true }
+                }
+                fail err
+            }
             if jobs[i].child.wait_within(20_000_000)?.is_none() { continue }
             let job = jobs.remove(i) catch { std.NotFound {} => fail invalid("missing provider job") }
             let Job { child, pending, stream, .. } = move job
             let status = std.sys.IoChild.close_exit(move child)?
             if status != (.Code { code: 0 }) {
                 if classifier { fail invalid("classifier HTTPS request failed") }
-                if status is .Code { code } { fail worker_failure(id, code) }
-                fail stop_error("worker_exit", "provider worker terminated")
+                let usage: Option<Usage> = if stream.settled { stream.usage.clone() } else { .None }
+                if status is .Code { code } {
+                    let err = if stream.settled && (code == 41 || code == 42 || code == 43 || code == 47 || code == 48 || code == 50) {
+                        stop_error("worker_exit", "provider call $id failed after response completion")
+                    } else {
+                        worker_failure(id, code)
+                    }
+                    if !stream.settled && (code == 41 || code == 42 || code == 43 || code == 47 || code == 48 || code == 50) {
+                        let reason = match code {
+                            41 => "authorization",
+                            42 => "usage_limit",
+                            48 | 50 => "preflight_error",
+                            _ => "client_rejected",
+                        }
+                        return .Rejected { id, reason: reason.clone(), message: err.message }
+                    }
+                    // Drain healthy siblings on provider-side errors (5xx, transport, framing);
+                    // fail fast on unexpected local worker crashes (e.g. exit 1) while preserving known usage.
+                    let provider_err = code == 44 || code == 45 || code == 46 || code == 49
+                    if provider_err || usage.is_some() {
+                        return .Failed { id, err, usage, fatal: !provider_err }
+                    }
+                    fail err
+                }
+                let err = stop_error("worker_exit", "provider worker terminated")
+                if usage.is_some() {
+                    return .Failed { id, err, usage, fatal: true }
+                }
+                fail err
             }
-            if !classifier && !pending.is_empty() { fail stop_error("framing_error", "truncated Responses stream") }
-            return .Some((id, move pending, move stream))
+            if !classifier && !pending.is_empty() {
+                let usage: Option<Usage> = if stream.settled { stream.usage.clone() } else { .None }
+                return .Failed { id, err: stop_error("framing_error", "truncated Responses stream"), usage, fatal: false }
+            }
+            return .Done { id, pending, stream }
         }
         if classifier {
             if jobs[i].pending.len() + chunk.len() > MAX_FRAME + 3 { fail invalid("oversized classifier response") }
             jobs[i].pending.push_bytes(chunk.view_of())
         } else {
             let stream = std.mem.replace(mut jobs[i].stream, Stream {})
-            let received = try feed_responses(mut jobs[i].pending, mut stream, chunk.view_of())
+            let received: Result<(), jsonrpc.RpcError> = try feed_responses(mut jobs[i].pending, mut stream, chunk.view_of())
             jobs[i].stream = move stream
-            received?
+            if move received is .Err(err) {
+                let job = jobs.remove(i) catch { std.NotFound {} => fail invalid("missing provider job") }
+                let usage: Option<Usage> = if job.stream.settled { job.stream.usage.clone() } else { .None }
+                std.sys.IoChild.abort(move job.child)
+                return .Failed { id, err, usage, fatal: false }
+            }
         }
         chunk.clear()
         drained = true
     }
     wait = if drained { 0 } else { 20_000_000 }
-    .None
+    .Idle
 }
 
 priv fn live(path: str, classifier: bool, program: str) -> u8
@@ -160,7 +270,7 @@ priv fn live(path: str, classifier: bool, program: str) -> u8
             std.json.Bad { .. } => fail invalid("expected goal, evidence and either tasks or delegate; optional concurrency, max_attempts, model, thinking; dollar caps are unsupported"),
         }
         log = new_live(move key, move spec)?
-        if program == SELF && !signed_in() { fail invalid(LOGIN_REQUIRED.clone()) }
+        if auth_error_for(program) is .Some(msg) { fail invalid(msg) }
     }
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(journal), .ReadWriteCreateNew, 384)?
     defer std.sys.Fs.close_quiet(move fd)
@@ -173,57 +283,140 @@ priv fn live(path: str, classifier: bool, program: str) -> u8
 
 priv fn new_live(move key: str, move spec: Spec) -> Ledger fails { jsonrpc.RpcError } {
     let Spec { goal, tasks, evidence, concurrency, max_attempts, delegate, model, thinking } = move spec
-    let limit = max_attempts ?? (if delegate.is_some() { 3u64 } else { tasks.len() + 1 + std.num.min(concurrency, tasks.len()) })
+    let limit = max_attempts ?? (if delegate.is_some() { 4u64 } else { tasks.len() + 1 + std.num.min(concurrency, tasks.len()) })
     let profile = live_profile(limit, delegate.is_some())
     profile.model = selected_model(model, thinking)?
     profile.thinking = move thinking
     check_inputs(goal, tasks, evidence)?
     let log = Ledger {}
-    let _ = append(mut log, .Submit(Plan { key, goal, tasks, concurrency, delegate, provider: .Some(move profile) }))?
+    let _ = append(mut log, .Submit(Plan { key, goal, tasks, concurrency, delegate, provider: .Some(move profile), version: .Some(VERSION.clone()) }))?
     let _ = append(mut log, .Share(Shared { evidence }))?
     log
 }
 
+priv fn has_research_capacity(log: Ledger, running_jobs: u64) -> bool fails { jsonrpc.RpcError } {
+    let active_entries = if log.active >= running_jobs { log.active * 2 - running_jobs } else { log.active }
+    let delegate_reserve = if plan(log)?.delegate.is_some() && log.request == 0 && review_allowed(log) { 2u64 } else { 0u64 }
+    let unstarted = (if log.remaining >= log.active { log.remaining - log.active + 1 } else { 0u64 }) + delegate_reserve
+    log.entries.len() + active_entries + unstarted * 3 + 1 <= MAX_ENTRIES
+}
+
 // Both CLI and RPC use the same write-ahead scheduler. False means interrupted.
 priv fn advance(mut log: Ledger, fd: std.os.Fd, mut jobs: Vec<Job>, cmd: std.sys.Command,
-    signals: std.sys.SignalWatcher, mut wait: u64, announce: bool) -> bool
+    signals: std.sys.SignalWatcher, mut wait: u64, announce: bool, mut deferred: Option<jsonrpc.RpcError>) -> bool
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals }
     fails { std.sys.IoError, jsonrpc.RpcError } {
     if std.sys.Signals.try_recv(signals)?.is_some() { return false }
-    if log.entries[0].event is .Classify(c) {
-        if jobs.is_empty() { launch(mut jobs, cmd, 1, classifier_body(c)?)? }
-    } else if jobs.is_empty() || jobs.len() < std.num.min(log.remaining, plan(log)?.concurrency) {
-        let before = log.entries.len()
-        let work = dispatch(mut log, .None)?
-        persist(log, fd, before)?
-        for id in work.pending {
-            let running = false
-            for job in jobs { if job.id == id { running = true } }
-            if !running {
-                if std.sys.Signals.try_recv(signals)?.is_some() { return false }
-                let start = log.entries.len()
-                let _ = append(mut log, .Attempt { call_id: id })?
-                persist(log, fd, start)?
-                let ctx = input(log, id)?
-                let prompt = std.json.encode(ctx)
-                if ctx.agent == 0 { check_sensitive(prompt)? }
-                if announce { std.sys.Stdio.eprintln("Agent ${ctx.agent}: starting call $id") }
-                launch(mut jobs, cmd, id, move prompt)?
+    if deferred.is_none() {
+        if log.entries[0].event is .Classify(c) {
+            if jobs.is_empty() { launch(mut jobs, cmd, 1, classifier_body(c)?)? }
+        } else if jobs.is_empty() || jobs.len() < std.num.min(log.remaining, plan(log)?.concurrency) {
+            let before = log.entries.len()
+            let work = dispatch(mut log, .None)?
+            persist(log, fd, before)?
+            for id in work.pending {
+                let running = false
+                for job in jobs { if job.id == id { running = true } }
+                if !running {
+                    if std.sys.Signals.try_recv(signals)?.is_some() { return false }
+                    if !has_research_capacity(log, jobs.len())? {
+                        fail invalid("journal capacity reached; start a new run")
+                    }
+                    let start = log.entries.len()
+                    let attempt = append(mut log, .Attempt { call_id: id })?
+                    persist(log, fd, start)?
+                    let ctx = input(log, id)?
+                    let prompt = std.json.encode(ctx)
+                    if ctx.agent == 0 { check_sensitive(prompt)? }
+                    if announce { std.sys.Stdio.eprintln("Agent ${ctx.agent}: starting call $id") }
+                    let launched: Result<(), jsonrpc.RpcError> = try launch(mut jobs, cmd, id, move prompt)
+                    if move launched is .Err(err) {
+                        if err.data == .Some("\"preflight_error\"") && log.entries.len() < MAX_ENTRIES {
+                            let before = log.entries.len()
+                            let _ = append(mut log, .Rejected { call_id: id, attempt, reason: "preflight_error", usage: .None })?
+                            persist(log, fd, before)?
+                            // Drain any already-launched sibling instead of stranding its open attempt.
+                            if !jobs.is_empty() {
+                                if deferred.is_none() { deferred = .Some(move err) }
+                                break
+                            }
+                        }
+                        fail err
+                    }
+                }
             }
         }
     }
-    let .Some(result) = collect(mut jobs, cmd.timeout_ns, mut wait, classifying(log))? else { return true }
-    let (id, pending, stream) = move result
-    let settled = log.entries.len()
-    if log.entries[0].event is .Classify(c) {
-        let answers = classifier_response(c, pending.view_of())?
-        let _ = append(mut log, .Classified(move answers))?
-    } else {
-        let (decision, trace) = finish(move stream, id)?
-        trace.attempt = log.slots[snapshot(log, id)?.agent].attempt
-        let _ = record(mut log, .Decide(move decision), .Some(move trace))?
+    match collect(mut jobs, cmd.timeout_ns, mut wait, classifying(log))? {
+        .Idle => return true,
+        .Failed { id, err, usage, fatal } => {
+            if !classifying(log) && usage.is_some() && log.entries.len() < MAX_ENTRIES {
+                let agent = snapshot(log, id)?.agent
+                if log.slots[agent].attempt is .Some(attempt) && log.slots[agent].failed_attempt != attempt {
+                    let before = log.entries.len()
+                    let _ = append(mut log, .Rejected { call_id: id, attempt, reason: "stream_error", usage })?
+                    persist(log, fd, before)?
+                }
+            }
+            if fatal { fail err }
+            if deferred.is_none() { deferred = .Some(move err) }
+        },
+        .Rejected { id, reason, message } => {
+            if !classifying(log) && log.entries.len() < MAX_ENTRIES {
+                let agent = snapshot(log, id)?.agent
+                if log.slots[agent].attempt is .Some(attempt) {
+                    let before = log.entries.len()
+                    let _ = append(mut log, .Rejected { call_id: id, attempt, reason: reason.clone(), usage: .None })?
+                    persist(log, fd, before)?
+                }
+            }
+            let err = stop_error(reason, move message)
+            if deferred.is_none() { deferred = .Some(move err) }
+        },
+        .Done { id, pending, stream } => {
+            let settled = log.entries.len()
+            if log.entries[0].event is .Classify(c) {
+                let answers = classifier_response(c, pending.view_of())?
+                let _ = append(mut log, .Classified(move answers))?
+                persist(log, fd, settled)?
+            } else {
+                let settled_stream = stream.settled
+                let usage = stream.usage.clone()
+                let recorded: Result<(), jsonrpc.RpcError> = try {
+                    let (decision, trace) = finish(move stream, id)?
+                    trace.attempt = log.slots[snapshot(log, id)?.agent].attempt
+                    let _ = record(mut log, .Decide(move decision), .Some(move trace))?
+                }
+                match move recorded {
+                    .Ok(()) => persist(log, fd, settled)?,
+                    .Err(err) => {
+                        if settled_stream && log.entries.len() < MAX_ENTRIES {
+                            let agent = snapshot(log, id)?.agent
+                            if log.slots[agent].attempt is .Some(attempt) {
+                                let is_refusal = err.data == .Some("\"refused\"")
+                                let reason = if is_refusal { "refused" } else { "invalid_answer" }
+                                let _ = append(mut log, .Rejected { call_id: id, attempt, reason, usage })?
+                                persist(log, fd, settled)?
+                                let limit = attempt_limit(log)?
+                                let future_needed = if log.remaining >= jobs.len() { log.remaining - jobs.len() + 1 } else { 1u64 }
+                                let can_retry = !is_refusal && plan(log)?.delegate.is_none() && deferred.is_none() &&
+                                    log.attempts + future_needed <= limit && has_research_capacity(log, jobs.len())?
+                                if !can_retry && deferred.is_none() { deferred = .Some(move err) }
+                            } else {
+                                if deferred.is_none() { deferred = .Some(move err) }
+                            }
+                        } else {
+                            if deferred.is_none() { deferred = .Some(move err) }
+                        }
+                    },
+                }
+            }
+        },
     }
-    persist(log, fd, settled)?
+    if jobs.is_empty() && deferred.is_some() {
+        let .Some(err) = std.mem.replace(mut deferred, .None) else { fail invalid("missing deferred error") }
+        fail err
+    }
     true
 }
 
@@ -236,8 +429,19 @@ priv fn execute(mut log: Ledger, fd: std.os.Fd, program: str) -> u8
     let jobs = Vec.new_linear<Job>()
     defer stop_all(move jobs)
     let wait: u64 = 0
+    let deferred: Option<jsonrpc.RpcError> = .None
     while !complete(log) {
-        if !advance(mut log, fd, mut jobs, cmd, signals, mut wait, true)? { fail invalid("live run cancelled") }
+        let ok = advance(mut log, fd, mut jobs, cmd, signals, mut wait, true, mut deferred) catch {
+            jsonrpc.RpcError { code, message, data } => {
+                let _ = persist_settled_research(mut log, fd, mut jobs)?
+                fail jsonrpc.RpcError { code, message, data }
+            },
+            _ => ?,
+        }
+        if !ok {
+            let _ = persist_settled_research(mut log, fd, mut jobs)?
+            fail invalid("live run cancelled")
+        }
     }
     report(log)?
     0

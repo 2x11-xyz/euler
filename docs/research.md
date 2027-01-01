@@ -6,7 +6,7 @@ To explore a finished investigation without signing in, [verify the sample run](
 
 ## Run a live study
 
-[Sign in with ChatGPT](../README.md#getting-started). Live studies send your inputs to OpenAI and use ChatGPT quota. Remove secrets first; Euler catches only some credential formats.
+[Sign in with ChatGPT](../README.md#getting-started) or set `OPENAI_API_KEY` (when signed in, Euler uses your ChatGPT session; otherwise it falls back to `OPENAI_API_KEY`). Live studies send your inputs to OpenAI and spend ChatGPT quota or OpenAI API billing. Remove secrets first; Euler catches only some credential formats.
 
 Save this as `study.json` in a private directory. Euler writes its journal there too.
 The examples use `./euler` from the extracted folder. If you work elsewhere, use the absolute path to the binary.
@@ -54,7 +54,7 @@ B leads 73% to 27% overall, but A leads in both the morning and the evening. Why
 The report ends with:
 
 ```text
-Verified 12 events and their citation links.
+Verified 12 events and their citation visibility.
 ```
 
 Use `./euler verify JOURNAL.jsonl --decisions` to omit provider traces from a completed research report (journals up to 4 MiB). Verification checks that every decision cites evidence available to that agent at the time; it does not establish that a claim is true or that the file is authentic.
@@ -74,13 +74,16 @@ Always pass the journal path printed by `run`, not the input spec. Only resume p
 - `resume` acquires an exclusive lock, never reruns completed workers, and prints the report if the run already finished.
 - `run` always starts a new investigation. Plain `rpc JOURNAL` is offline; `--live` and `--code` enable requests that can spend quota.
 
-Before each model call, Euler syncs a numbered attempt to disk. An attempt without a recorded decision may already have used quota if the process stopped mid-call. Confirm old workers have stopped; if you accept the risk of repeat charges, run:
+Before each model call, Euler syncs a numbered attempt to disk. An attempt without a recorded decision may already have used quota or API billing if the process stopped mid-call. Confirm old workers have stopped; if you accept the risk of repeat charges, run:
 
 ```sh
 ./euler resume JOURNAL.jsonl --retry-uncertain
 ```
 
 Each retry creates a new attempt for the same assignment, and earlier attempts remain in the journal.
+
+- **Automatic in-budget retries (non-delegating only):** If a non-delegating worker or synthesis call completes (`response.completed`) with a malformed or invalid answer, Euler records a `Rejected` (`invalid_answer`) entry with its known usage and automatically starts another paid attempt while `max_attempts` and journal capacity allow.
+- **No automatic retries for uncertain or rejected calls:** Interrupted/uncertain calls, post-completion stream/worker crashes, settled refusals (`refused`), definitive pre-execution failures (`authorization`, `usage_limit`, `client_rejected`, `preflight_error`), and delegated runs are never retried automatically. Definitive pre-execution failures can be resumed without `--retry-uncertain`; uncertain attempts always require explicit consent.
 
 ### Limit attempts
 
@@ -98,7 +101,7 @@ Use `delegate` instead of `tasks` in `run` or RPC `start` to let a single parent
 
 The parent either answers directly (1 call) or asks one child to check a specific uncertainty and then answers (3 calls). There is no recursion. The child sees only its task and the original shared data; the returning parent cites the data, its request, and the child's finding. Instructions ask how the check affected the answer, though Euler verifies citations rather than the explanation. `verify` displays the request and reason; `results` returns only terminal findings.
 
-Concurrency is fixed at `1`. `max_attempts` defaults to `3` (minimum `3`); set `4` to allow one interrupted call even on the 3-call path. There are no automatic retries, and an unauthorized delegation request stops execution instead of launching a child.
+Concurrency is fixed at `1`. `max_attempts` defaults to `4` (minimum `3`) so an interrupted initial call can still finish on the 3-call path. There are no automatic retries, and an unauthorized delegation request stops execution instead of launching a child.
 
 ### Optional spending rule
 
@@ -142,7 +145,7 @@ Launch `./euler rpc JOURNAL.jsonl --live` as a child process over stdin and stdo
 | `status` | Poll `running`, `completed`, `workers`, `pending`, attempt counts, `outcome`, `exhausted` and `retry_token`. `failure` reports errors in this session only. |
 | `event` | Read events by `params.id` from your last cursor + 1 through the new `status.cursor`. |
 | `cancel` | Stops and reaps provider processes before replying. `EOF`, `SIGINT`, `SIGTERM`, and `SIGHUP` also stop the server and workers; recorded decisions survive, though remote charges may still apply. |
-| `resume` | On a journal reopened with `--live`, call with no params for unattempted work. If `status.retry_token` is set, confirm old workers stopped and accept possible repeat charges before passing `params.retry_token` (valid only for that run and cursor). No automatic retry or detached service. |
+| `resume` | On a journal reopened with `--live`, call with no params for unattempted work or definitive pre-execution rejections. If `status.retry_token` is set, confirm old workers stopped and accept possible repeat charges before passing `params.retry_token` (valid only for that run and cursor). Never retries uncertain attempts, refusals, pre-execution failures, or delegated runs automatically, and runs no detached service; in non-delegating live runs, settled invalid answers may automatically retry within `max_attempts`. |
 | `results` | After `outcome` is set, returns terminal decisions in task order, parent last, without provider traces. |
 | `evaluate` | Takes a policy as `params` and returns the same JSON receipt as CLI `evaluate`. |
 
@@ -195,7 +198,7 @@ Run under a trusted supervisor in a private directory with pre-redacted inputs. 
 | Scope | Limit |
 | --- | --- |
 | Live concurrency | Default `1`, maximum `4` |
-| Live worker timeout | 3 minutes per process |
+| Live worker timeout | 10 minutes per process |
 | Live worker claim + basis | 1 KiB (so all 128 findings fit in the parent request) |
 | Live response budgets | 512 KiB output metadata, 512 KiB retained trace (byte-bounded, not item-counted; oversized responses rejected, never truncated) |
 | Live SSE streams | 1 MiB per line, 8 MiB per call |

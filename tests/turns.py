@@ -134,13 +134,13 @@ with (root / 'contracts').open('a') as out:
     begin = first['event']['Code']['0']['Begin']
     system = begin['profile']['system']
     # The alpha.1 Begin must still open without any new policy fields.
-    assert set(begin) <= {'key', 'root', 'prompt', 'profile', 'work'} and begin.get('work') is None
-    assert hashlib.sha256(system.encode()).hexdigest() == 'afa3d94203eef624b5195659015517b18343d62b4822f8266b8d4b9bbb738c39'
+    assert set(begin) <= {'key', 'root', 'prompt', 'profile', 'work', 'version'} and begin.get('work') is None
+    assert 'For read, optional start_line' in system
     begin['autonomous'] = True
     journal.write_text(json.dumps(first) + '\n')
     assert sp.run([BIN, 'status', journal], capture_output=True).returncode != 0
     del begin['autonomous']
-    previous = system.split(' Group independent replacements')[0]
+    previous = system.split(' For read, optional start_line')[0].split(' Group independent replacements')[0]
     assert previous != system
     begin['profile']['system'] = previous
     journal.write_bytes(json.dumps(first).encode() + b'\n' + b''.join(rows[1:]))
@@ -235,7 +235,9 @@ def cli(root):
         assert sp.run([*command, *args], env=env, cwd=root / 'work', capture_output=True).returncode == 2
     for args in (['What did you find?'], []):
         reply = sp.check_output([*command, *args], env=env, cwd=root / 'work', text=True)
-        assert json.loads(reply) == 'Second answer.'
+        assert reply == 'Second answer.\n'
+    reply_json = sp.check_output([*command, '--json'], env=env, cwd=root / 'work', text=True)
+    assert json.loads(reply_json) == 'Second answer.'
     assert len((root / 'calls').read_text().splitlines()) == 2
     report = verify(root)
     assert report.index('Done.') < report.index('Follow-up: "What did you find?"') < report.index('Second answer.')

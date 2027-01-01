@@ -1,24 +1,139 @@
 namespace euler
 
 priv const FILE_LIMIT: u64 = 262_144
+priv const READ_FILE_LIMIT: u64 = 4_194_304
 priv const FILE_OUTPUT: u64 = 16_384
+priv const SEARCH_LINE_LIMIT: u64 = 512
 priv const FILE_DEPTH: u64 = 32
 
-priv fn workspace_name(name: str) -> bool {
-    if name.is_empty() || name.len() > 255 || name.starts_with(".") || name.contains("\\") || name.contains(":") { return false }
+priv fn allowed_dotname(lower: str) -> bool {
+    match lower {
+        ".github" | ".gitignore" | ".gitattributes" | ".gitmodules" | ".editorconfig" |
+        ".dockerignore" | ".clang-format" | ".prettierrc" | ".prettierrc.json" |
+        ".eslintrc" | ".eslintrc.json" | ".python-version" | ".nvmrc" | ".node-version" |
+        ".tool-versions" | ".mise.toml" | ".devcontainer" | ".vscode" => true,
+        _ => false,
+    }
+}
+
+priv fn skipped_search_dir(name: str) -> bool {
+    match name {
+        ".git" | "node_modules" | "target" | "__pycache__" | ".venv" | "venv" | "dist" | "build" => true,
+        _ => false,
+    }
+}
+
+priv fn is_code_or_doc_ext(ext: str) -> bool {
+    match ext {
+        "blood" | "py" | "pyi" | "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "jsx" | "tsx" |
+        "rs" | "go" | "c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" |
+        "java" | "kt" | "kts" | "scala" | "cs" | "fs" | "rb" | "php" | "swift" | "m" | "mm" |
+        "zig" | "nim" | "lua" | "pl" | "pm" | "r" | "jl" | "ex" | "exs" | "erl" | "hrl" |
+        "hs" | "ml" | "mli" | "clj" | "cljs" | "el" | "lisp" | "scm" | "dart" | "v" | "sv" |
+        "sql" | "graphql" | "gql" | "proto" |
+        "html" | "htm" | "css" | "scss" | "sass" | "less" | "vue" | "svelte" | "astro" |
+        "md" | "mdx" | "rst" | "adoc" | "tex" | "qml" => true,
+        _ => false,
+    }
+}
+
+priv fn has_credential_segment(stem: str) -> bool {
+    let bytes: [u8] = stem
+    let start: u64 = 0
+    for i in 0..=bytes.len() {
+        if i == bytes.len() || bytes[i] == 46 || bytes[i] == 95 || bytes[i] == 45 {
+            if i > start {
+                match stem[start..i] {
+                    "auth" | "oauth" | "token" | "tokens" | "session" | "sessions" | "cookie" | "cookies" | "registration" => return true,
+                    _ => {},
+                }
+            }
+            start = i + 1
+        }
+    }
+    false
+}
+
+priv fn is_credential_file(lower: str) -> bool {
+    if lower == "id_rsa" || lower == "id_dsa" || lower == "id_ecdsa" || lower == "id_ed25519" {
+        return true
+    }
+    for ext in [".pem", ".key", ".ppk", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".env",
+                ".secret", ".secrets", ".cred", ".creds", ".pwd", ".pass"] {
+        if lower.ends_with(ext) { return true }
+    }
+    let pair = lower.rsplit_once(".") ?? std.text.Pair { before: lower.clone(), after: "" }
+    if is_code_or_doc_ext(pair.after) { return false }
+    if (lower.starts_with("id_rsa") || lower.starts_with("id_dsa") || lower.starts_with("id_ecdsa") || lower.starts_with("id_ed25519")) &&
+        pair.after != "pub" {
+        return true
+    }
+    for word in [
+        "credential", "secret", "password", "passwd",
+        "api_key", "api-key", "apikey", "private_key", "private-key", "privatekey",
+        "access_key", "access-key", "accesskey", "kubeconfig", "netrc", "htpasswd", "pgpass",
+        "service_account", "service-account",
+    ] {
+        if lower.contains(word) { return true }
+    }
+    has_credential_segment(lower)
+}
+
+priv fn workspace_base_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || name == "." || name == ".." || name.contains("\\") || name.contains(":") { return false }
     for c in name.chars() { if c < 32 || c == 127 { return false } }
     let lower = std.text.ascii_lower_str(name)
-    for marker in ["credential", "secret", "password", "private_key", "api_key", "apikey", "kubeconfig", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"] {
-        if lower.contains(marker) { return false }
-    }
-    for ext in [".jsonl", ".pem", ".key", ".p12", ".pfx", ".jks", ".env"] {
-        if lower.ends_with(ext) { return false }
-    }
-    let stem = lower[..(lower.find(".") ?? lower.len())]
-    for base in ["auth", "session", "registration", "token", "tokens", "netrc"] {
-        if stem == base { return false }
-    }
+    if lower.starts_with(".") && !allowed_dotname(lower) { return false }
     (try check_sensitive(name)).is_ok()
+}
+
+priv fn workspace_dir_name(name: str) -> bool {
+    if !workspace_base_name(name) { return false }
+    let lower = std.text.ascii_lower_str(name)
+    for word in [
+        "secret", "credential", "password", "passwd",
+        "private_key", "private-key", "api_key", "api-key", "apikey",
+        "kubeconfig", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+    ] {
+        if lower.contains(word) { return false }
+    }
+    true
+}
+
+priv fn workspace_file_name(name: str) -> bool {
+    if !workspace_base_name(name) { return false }
+    !is_credential_file(std.text.ascii_lower_str(name))
+}
+
+priv fn path_has_credential_dir_segment(prefix: str) -> bool {
+    if prefix.is_empty() { return false }
+    let lower = std.text.ascii_lower_str(prefix)
+    for part in lower.split_views("/") {
+        if has_credential_segment(part) { return true }
+    }
+    false
+}
+
+priv fn is_project_manifest(lower: str) -> bool {
+    match lower {
+        "cargo.toml" | "cargo.lock" | "package.json" | "package-lock.json" |
+        "tsconfig.json" | "pyproject.toml" | "setup.cfg" | "go.mod" | "go.sum" |
+        "makefile" | "cmakelists.txt" | "package.blood" | "blood-lint.json" |
+        "build.gradle" | "pom.xml" | "gemfile" | "composer.json" | "flake.nix" |
+        "readme" | "readme.txt" | "license" | "license.txt" | "authors" | "authors.txt" => true,
+        _ => false,
+    }
+}
+
+priv fn workspace_file_in_dir(dir_prefix: str, name: str) -> bool {
+    if !workspace_file_name(name) { return false }
+    if path_has_credential_dir_segment(dir_prefix) {
+        let lower = std.text.ascii_lower_str(name)
+        if is_project_manifest(lower) { return true }
+        let pair = lower.rsplit_once(".") ?? std.text.Pair { before: lower.clone(), after: "" }
+        if !is_code_or_doc_ext(pair.after) { return false }
+    }
+    true
 }
 
 // Linux procfs gives Fs a descriptor-relative path. Only the pinned directory
@@ -44,7 +159,7 @@ priv fn workspace_dir(path: str) -> std.os.Fd from {}
     errdefer std.sys.Fs.close_quiet(move dir)
     if !path.is_empty() {
         for part in path.split_views("/") {
-            if !workspace_name(part) { fail invalid("use a relative, non-hidden workspace path") }
+            if !workspace_dir_name(part) { fail invalid("use a relative, non-hidden workspace path") }
             let full = "${pinned(dir)?}/$part"
             let next = workspace_child(dir, full, std.sys.Fs.lstat(full)?)?
             std.sys.Fs.close_quiet(move dir)
@@ -58,24 +173,76 @@ priv fn workspace_target(path: str) -> (std.os.Fd, str) from {}
     needs { std.sys.Fs } fails { std.sys.IoError, jsonrpc.RpcError } {
     if path.starts_with("/") || path.len() > 4096 { fail invalid("use a relative workspace path") }
     let pair = path.rsplit_once("/") ?? std.text.Pair { before: "", after: path.clone() }
-    if !workspace_name(pair.after) { fail invalid("invalid or protected file name") }
+    if !workspace_file_in_dir(pair.before, pair.after) { fail invalid("invalid or protected file name") }
     let dir = workspace_dir(pair.before)?
     errdefer std.sys.Fs.close_quiet(move dir)
     let full = "${pinned(dir)?}/${pair.after}"
     (move dir, move full)
 }
 
-priv fn workspace_text(path: str, st: std.sys.Stat) -> str
+priv fn is_excluded_file(st: std.sys.Stat, exclude: Option<(u64, u64)>) -> bool {
+    if exclude is .Some((dev, ino)) { return st.dev == dev && st.inode == ino }
+    false
+}
+
+priv fn has_euler_header_shape_raw(line: [u8]) -> bool fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(line)
+    if doc.field("id")?.as_u64()? != 1 { return false }
+    let ev = doc.field("event")?
+    if ev.get_field("Code")? is .Some(code) &&
+        code.get_field("0")? is .Some(inner) &&
+        inner.get_field("Begin")? is .Some(begin) {
+        return begin.get_field("key")? is .Some(_)
+    }
+    if ev.get_field("Submit")? is .Some(sub) &&
+        sub.get_field("0")? is .Some(inner) {
+        return inner.get_field("key")? is .Some(_)
+    }
+    if ev.get_field("Classify")? is .Some(cls) &&
+        cls.get_field("0")? is .Some(inner) {
+        return inner.get_field("model")? is .Some(_)
+    }
+    false
+}
+
+priv fn has_euler_header_shape(line: [u8]) -> bool {
+    has_euler_header_shape_raw(line) catch { std.json.Bad { .. } => false }
+}
+
+priv fn is_euler_journal(text: str) -> bool {
+    let end = text.find_byte_in(0, text.len(), 10)
+    let first = text[..end].trim()
+    if !first.starts_with("{") { return false }
+    let entry: Option<Entry> = try std.json.decode<Entry>(first)
+    if entry is .Some(e) && e.id == 1 {
+        return e.event is .Submit(_) || e.event is .Code(.Begin { .. }) || e.event is .Classify(_)
+    }
+    if has_euler_header_shape(first) { return true }
+    // Fall back to truncated-prefix detection for mid-write crashes.
+    first.starts_with("{\"id\":1,\"event\":{\"Code\":{\"0\":{\"Begin\":{\"key\":") ||
+        first.starts_with("{\"id\":1,\"event\":{\"Submit\":{\"0\":{\"key\":") ||
+        first.starts_with("{\"id\":1,\"event\":{\"Classify\":{\"0\":{\"model\":")
+}
+
+priv fn workspace_text_raw(path: str, st: std.sys.Stat, limit: u64 = FILE_LIMIT, exclude: Option<(u64, u64)> = .None) -> str
     needs { std.sys.Fs } fails { std.sys.IoError, jsonrpc.RpcError } {
     if !(st.kind is .File) || st.nlink != 1 { fail invalid("expected a regular file without links") }
-    if st.len > FILE_LIMIT { fail invalid("file exceeds 256 KiB") }
+    if is_excluded_file(st, exclude) { fail invalid("active journal cannot be read as workspace evidence") }
+    if st.len > limit { fail invalid("file exceeds ${limit / 1024} KiB") }
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
     if std.sys.Fs.stat_fd(fd)? != st { fail invalid("file changed") }
-    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, FILE_LIMIT)?
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, limit)?
     if bytes.len() != st.len || std.sys.Fs.stat_fd(fd)? != st { fail invalid("file changed") }
     let text = std.bytes.Bytes.into_str(move bytes) ?? fail invalid("expected UTF-8 text")
     if text.contains("\0") { fail invalid("binary file refused") }
+    if is_euler_journal(text) { fail invalid("Euler journal cannot be read as workspace evidence") }
+    text
+}
+
+priv fn workspace_text(path: str, st: std.sys.Stat) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, jsonrpc.RpcError } {
+    let text = workspace_text_raw(path, st, FILE_LIMIT)?
     check_sensitive(text, .Source)?
     text
 }
@@ -90,14 +257,16 @@ priv fn edit_digest(st: std.sys.Stat, text: str) -> str fails { jsonrpc.RpcError
     std.enc.hex_32(hash.finish())
 }
 
-priv fn file_version(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, jsonrpc.RpcError } {
+priv fn file_version(path: str, exclude: Option<(u64, u64)> = .None) -> str needs { std.sys.Fs } fails { std.sys.IoError, jsonrpc.RpcError } {
     let (dir, full) = workspace_target(path)?
     defer std.sys.Fs.close_quiet(move dir)
     let st = std.sys.Fs.lstat(full) catch {
         std.sys.IoError { kind: .NotFound, .. } => return "missing",
         _ => ?,
     }
-    edit_digest(st, workspace_text(full, st)?)?
+    let text = workspace_text_raw(full, st, FILE_LIMIT, exclude)?
+    check_sensitive(text, .Source)?
+    edit_digest(st, text)?
 }
 
 @derive(Copy)
@@ -156,9 +325,73 @@ priv fn replaced(text: str, a: Action) -> str fails { jsonrpc.RpcError } {
 }
 
 // Atomic replacement cannot copy ACLs from mode bits: group bits may be
-// an ACL mask. Query only the attribute list size, never attribute values.
+// an ACL mask. Only treat Linux ENOTSUP/EOPNOTSUPP (95) as unsupported;
+// fail closed on ERANGE/EIO/E2BIG and preserve integrity labels. Allow
+// matching security.selinux labels while refusing mismatched ones.
 pub extern service Metadata {
-    fn attributes(fd: i32, @ptr names: Option<[u8]>, size: std.ffi.CSize) -> i64 = "flistxattr";
+    fn attributes(fd: i32, @ptr names: Option<[u8]>, size: std.ffi.CSize) -> i64 fails { std.os.Errno } = "flistxattr";
+    fn list_attributes(fd: i32, @ptr mut names: [u8], size: std.ffi.CSize) -> i64 fails { std.os.Errno } = "flistxattr";
+    fn attr_len(fd: i32, @ptr name: [u8], @ptr value: Option<[u8]>, size: std.ffi.CSize) -> i64 fails { std.os.Errno } = "fgetxattr";
+    fn get_attr(fd: i32, @ptr name: [u8], @ptr mut value: [u8], size: std.ffi.CSize) -> i64 fails { std.os.Errno } = "fgetxattr";
+    fn check_access(dirfd: i32, @ptr path: [u8], mode: i32, flags: i32) -> i32 = "faccessat";
+}
+
+priv fn has_blocking_xattrs(fd: i32) -> bool needs { Metadata } {
+    let zero = std.ffi.CSize.from_u64(0)
+    let needed = Metadata.attributes(fd, .None, zero) catch {
+        std.os.Errno { code } => return code != 95,
+    }
+    if needed == 0 { return false }
+    if needed < 0 || needed > 4096 { return true }
+    let buf = Vec.filled(needed.to_u64(), 0u8)
+    let cap = buf.len()
+    let got = Metadata.list_attributes(fd, mut buf, std.ffi.CSize.from_u64(cap)) catch {
+        std.os.Errno { .. } => return true,
+    }
+    if got <= 0 || got.to_u64() > cap { return true }
+    let n = got.to_u64()
+    let start: u64 = 0
+    for i in 0..n {
+        if buf[i] != 0 { continue }
+        if i > start {
+            let name = std.text.from_utf8_lossy(buf[start..i])
+            if name != "security.selinux" { return true }
+        }
+        start = i + 1
+    }
+    start != n
+}
+
+priv fn selinux_label(fd: i32) -> Option<Vec<u8>> needs { Metadata } fails { jsonrpc.RpcError } {
+    let name: [u8] = "security.selinux\0"
+    let zero = std.ffi.CSize.from_u64(0)
+    let needed = Metadata.attr_len(fd, name, .None, zero) catch {
+        std.os.Errno { code } => {
+            if code == 61 || code == 95 { return .None }
+            fail invalid("cannot inspect SELinux security label")
+        },
+    }
+    if needed == 0 { return .Some([]) }
+    if needed < 0 || needed > 4096 { fail invalid("SELinux security label too large") }
+    let buf = Vec.filled(needed.to_u64(), 0u8)
+    let cap = buf.len()
+    let got = Metadata.get_attr(fd, name, mut buf, std.ffi.CSize.from_u64(cap)) catch {
+        std.os.Errno { .. } => fail invalid("cannot read SELinux security label"),
+    }
+    if got != needed { fail invalid("SELinux security label changed during edit") }
+    .Some(move buf)
+}
+
+priv fn same_label(a: Option<Vec<u8>>, b: Option<Vec<u8>>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if x[i] != y[i] { return false } }
+            true
+        },
+        _ => false,
+    }
 }
 
 priv fn lock_original(full: str, expected: std.sys.Stat, tmp: std.os.Fd) -> std.os.Fd from {}
@@ -173,9 +406,13 @@ priv fn lock_original(full: str, expected: std.sys.Stat, tmp: std.os.Fd) -> std.
     if std.sys.stat_uid(old) != std.sys.stat_uid(new) || std.sys.stat_gid(old) != std.sys.stat_gid(new) {
         fail invalid("replacement would change owner or group")
     }
-    let zero = std.ffi.CSize.from_u64(0)
-    if Metadata.attributes(src.borrow().raw_fd(), .None, zero) != 0 || Metadata.attributes(tmp.borrow().raw_fd(), .None, zero) != 0 {
+    let src_fd = src.borrow().raw_fd()
+    let tmp_fd = tmp.borrow().raw_fd()
+    if has_blocking_xattrs(src_fd) || has_blocking_xattrs(tmp_fd) {
         fail invalid("cannot safely replace files with ACLs or extended attributes")
+    }
+    if !same_label(selinux_label(src_fd)?, selinux_label(tmp_fd)?) {
+        fail invalid("replacement would change SELinux security label")
     }
     move src
 }
@@ -189,45 +426,71 @@ priv fn write_edit_temp(fd: std.os.Fd, tmp: str, content: str, original: Option<
     if written.nlink != 1 || std.sys.Fs.lstat(tmp)? != written { fail invalid("temporary file changed") }
 }
 
+priv fn definitive_publish_refusal(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Denied | .NotPermitted | .NotDir | .IsDir | .NotEmpty | .Invalid => true,
+        .Other { code } => code == 16 || code == 18 || code == 28 || code == 30 || code == 31 || code == 36 || code == 38 || code == 95 || code == 122,
+        _ => false,
+    }
+}
+
 priv fn publish_edit(dir: std.os.Fd, full: str, content: str, original: Option<std.sys.Stat>)
     needs { std.sys.Fs, std.os.Libc, Metadata } fails { std.sys.IoError, jsonrpc.RpcError } {
     if content.len() > FILE_LIMIT || content.contains("\0") { fail invalid("expected bounded text") }
     check_sensitive(content, .Source)?
     let (pid, seed) = std.sys.Fs.temp_seed(full)
     let tmp = "${pinned(dir)?}/.euler-$pid-$seed"
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 384)?
+    let mode: u32 = if original.is_some() { 384 } else { 420 }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, mode) catch {
+        std.sys.IoError { kind, .. } => fail invalid("cannot create temporary edit file ($kind); target untouched"),
+    }
     defer std.sys.Fs.close_quiet(move fd)
     errdefer { std.sys.Fs.remove(tmp) ?? () }
     if original is .Some(st) {
         // Hold the original inode lock through the final path check and rename.
         let src = lock_original(full, st, fd)?
         defer std.sys.Fs.close_quiet(move src)
-        write_edit_temp(fd, tmp, content, original)?
+        write_edit_temp(fd, tmp, content, original) catch {
+            std.sys.IoError { kind, .. } => fail invalid("cannot write temporary edit file ($kind); target untouched"),
+            _ => ?,
+        }
         let current = std.sys.Fs.lstat(full) ?? fail invalid("file changed during edit")
         if current != st { fail invalid("file changed during edit") }
-        std.sys.Fs.rename(tmp, full)?
+        std.sys.Fs.rename(tmp, full) catch {
+            std.sys.IoError { kind, path: io_path } => {
+                if definitive_publish_refusal(kind) { fail invalid("cannot publish edit ($kind); target untouched") }
+                fail std.sys.IoError { kind, path: io_path }
+            },
+        }
     } else {
-        write_edit_temp(fd, tmp, content, .None)?
+        write_edit_temp(fd, tmp, content, .None) catch {
+            std.sys.IoError { kind, .. } => fail invalid("cannot write temporary edit file ($kind); target untouched"),
+            _ => ?,
+        }
         // link, unlike rename, publishes the synced file only if still absent.
         std.sys.Fs.link_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(full)) catch {
             std.sys.IoError { kind: .Exists, .. } => fail invalid("file changed since proposal"),
-            _ => ?,
+            std.sys.IoError { kind, path: io_path } => {
+                if definitive_publish_refusal(kind) { fail invalid("cannot publish new file ($kind); target untouched") }
+                fail std.sys.IoError { kind, path: io_path }
+            },
         }
         std.sys.Fs.remove(tmp)?
     }
 }
 
-priv fn workspace_edit(dir: std.os.Fd, full: str, a: Action, expected: str) -> str
+priv fn workspace_edit(dir: std.os.Fd, full: str, a: Action, expected: str, exclude: Option<(u64, u64)> = .None) -> str
     needs { std.sys.Fs, std.os.Libc, Metadata } fails { std.sys.IoError, jsonrpc.RpcError } {
     if a.before.is_empty() {
         if expected != "missing" { fail invalid("creation requires an absent file") }
         publish_edit(dir, full, a.after, .None)?
     } else {
         let st = std.sys.Fs.lstat(full) ?? fail invalid("file changed since proposal")
-        let text = workspace_text(full, st) catch {
+        let text = workspace_text_raw(full, st, FILE_LIMIT, exclude) catch {
             std.sys.IoError { .. } => fail invalid("file changed or inaccessible"),
             _ => ?,
         }
+        check_sensitive(text, .Source)?
         if edit_digest(st, text)? != expected { fail invalid("file changed since proposal") }
         let updated = replaced(text, a)?
         if !a.more.is_empty() && updated == text { fail invalid("edit batch leaves file unchanged") }
@@ -237,7 +500,7 @@ priv fn workspace_edit(dir: std.os.Fd, full: str, a: Action, expected: str) -> s
     "edited ${a.path}"
 }
 
-priv struct FileSearch { output: str = "", entries: u64 = 4096, bytes: u64 = 8_388_608, truncated: bool = false }
+priv struct FileSearch { output: str = "", entries: u64 = 4096, bytes: u64 = 8_388_608, truncated: bool = false, skipped: u64 = 0 }
 
 priv fn search_matches(mut result: FileSearch, path: str, text: str, query: str) {
     let start: u64 = 0
@@ -250,12 +513,13 @@ priv fn search_matches(mut result: FileSearch, path: str, text: str, query: str)
         let left = if from == head.len() { start } else { start + from + 1 }
         let end = text.find_byte_in(at + query.len(), text.len(), 10)
         result.output.push("$path:$line:")
-        if at - left > 1024 {
-            left = text.floor_char_boundary(at - 256)
+        if at - left > 256 {
+            left = text.floor_char_boundary(at - 128)
             result.output.push("...")
         }
-        let right = if end - left > FILE_OUTPUT { text.floor_char_boundary(left + FILE_OUTPUT) } else { end }
+        let right = if end - left > SEARCH_LINE_LIMIT { text.floor_char_boundary(left + SEARCH_LINE_LIMIT) } else { end }
         result.output.push(text[left..right])
+        if right < end { result.output.push("...") }
         result.output.push("\n")
         line += std.bytes.count_byte(text[at..end], 10) + 1
         start = end + 1
@@ -263,7 +527,7 @@ priv fn search_matches(mut result: FileSearch, path: str, text: str, query: str)
     if start < text.len() && result.output.len() >= FILE_OUTPUT { result.truncated = true }
 }
 
-priv fn search_dir(dir: std.os.Fd, prefix: str, query: str, depth: u64, mut result: FileSearch)
+priv fn search_dir(dir: std.os.Fd, prefix: str, query: str, depth: u64, mut result: FileSearch, exclude: Option<(u64, u64)> = .None)
     needs { std.sys.Fs } fails { std.sys.IoError, jsonrpc.RpcError } {
     // Fs.list materializes one directory. Refuse large directories before listing.
     if depth > FILE_DEPTH || std.sys.Fs.stat_fd(dir)?.len > 524_288 { result.truncated = true; return }
@@ -271,56 +535,188 @@ priv fn search_dir(dir: std.os.Fd, prefix: str, query: str, depth: u64, mut resu
     for item in std.sys.Fs.list(base)? {
         if result.output.len() >= FILE_OUTPUT || result.entries == 0 || result.bytes == 0 { result.truncated = true; return }
         result.entries -= 1
-        if !workspace_name(item.name) { continue }
+        if !workspace_base_name(item.name) {
+            if !skipped_search_dir(item.name) {
+                result.skipped += 1
+                result.truncated = true
+            }
+            continue
+        }
         let path = if prefix.is_empty() { item.name.clone() } else { "$prefix/${item.name}" }
-        if path.len() > 4096 { continue }
+        if path.len() > 4096 { result.skipped += 1; result.truncated = true; continue }
         let full = "$base/${item.name}"
-        let st = std.sys.Fs.lstat(full) ?? continue
+        let st = std.sys.Fs.lstat(full) catch {
+            std.sys.IoError { .. } => { result.skipped += 1; result.truncated = true; continue },
+        }
         if st.kind is .Dir {
-            let child = workspace_child(dir, full, st) ?? continue
+            if !workspace_dir_name(item.name) {
+                result.skipped += 1
+                result.truncated = true
+                continue
+            }
+            if skipped_search_dir(item.name) { continue }
+            let child = workspace_child(dir, full, st) catch {
+                std.sys.IoError { .. } | jsonrpc.RpcError { .. } => { result.skipped += 1; result.truncated = true; continue },
+            }
             defer std.sys.Fs.close_quiet(move child)
             if query.is_empty() { result.output.push("$path/\n") }
-            search_dir(child, path, query, depth + 1, mut result) ?? continue
+            search_dir(child, path, query, depth + 1, mut result, exclude) catch {
+                std.sys.IoError { .. } | jsonrpc.RpcError { .. } => { result.skipped += 1; result.truncated = true; continue },
+            }
         } else if st.kind is .File && st.nlink == 1 {
+            if is_excluded_file(st, exclude) { continue }
+            if !workspace_file_in_dir(prefix, item.name) {
+                result.skipped += 1
+                result.truncated = true
+                continue
+            }
             if query.is_empty() {
                 result.output.push("$path\n")
             } else if st.len <= FILE_LIMIT {
                 if st.len > result.bytes { result.truncated = true; result.bytes = 0; return }
                 result.bytes -= st.len
-                let text = workspace_text(full, st) ?? continue
+                let text = workspace_text(full, st) catch {
+                    std.sys.IoError { .. } | jsonrpc.RpcError { .. } => { result.skipped += 1; result.truncated = true; continue },
+                }
                 search_matches(mut result, path, text, query)
+            } else {
+                result.skipped += 1
+                result.truncated = true
             }
+        } else {
+            result.skipped += 1
+            result.truncated = true
         }
     }
 }
 
-priv fn workspace_output(move text: str) -> str {
+priv fn workspace_output_with(move text: str, notice: str) -> str {
     if text.len() <= FILE_OUTPUT && std.json.str_encoded_len(text) <= 24_576 { return move text }
-    let notice = "\n[truncated]"
-    let end = text.floor_char_boundary(std.num.min(text.len(), FILE_OUTPUT - notice.len()))
-    while std.json.str_encoded_len(text[..end]) > 24_500 { end = text.floor_char_boundary(end / 2) }
+    let budget = if FILE_OUTPUT > notice.len() { FILE_OUTPUT - notice.len() } else { 0u64 }
+    let end = text.floor_char_boundary(std.num.min(text.len(), budget))
+    let enc_limit = if 24_576 > std.json.str_encoded_len(notice) { 24_576 - std.json.str_encoded_len(notice) } else { 0u64 }
+    while std.json.str_encoded_len(text[..end]) > enc_limit && end > 0 { end = text.floor_char_boundary(end / 2) }
     "${text[..end]}$notice"
 }
 
-priv fn file_action(a: Action, expected: str = "") -> str
+priv fn workspace_output(move text: str) -> str {
+    workspace_output_with(move text, "\n[truncated]")
+}
+
+priv fn read_lines_slice(text: str, start_line: u64, max_lines: u64) -> str {
+    let from = if start_line == 0 { 1u64 } else { start_line }
+    let limit = if max_lines == 0 { 200u64 } else { max_lines }
+    let out = ""
+    let line: u64 = 1
+    let shown: u64 = 0
+    let first_shown: u64 = 0
+    let last_shown: u64 = 0
+    let pos: u64 = 0
+    let more = false
+    while pos < text.len() {
+        let end = text.find_byte_in(pos, text.len(), 10)
+        let next = if end < text.len() { end + 1 } else { end }
+        if line >= from {
+            if shown == 0 && (next - pos) + 96 > FILE_OUTPUT {
+                let cut = text.floor_char_boundary(pos + FILE_OUTPUT - 96)
+                out.push(text[pos..cut])
+                out.push("\n[line $line truncated; pass start_line=${line + 1} for next line]")
+                return out
+            }
+            if shown >= limit || out.len() + (next - pos) + 64 > FILE_OUTPUT {
+                more = true
+                break
+            }
+            if first_shown == 0 { first_shown = line }
+            last_shown = line
+            out.push(text[pos..next])
+            shown += 1
+        }
+        line += 1
+        pos = next
+    }
+    if shown == 0 {
+        let total = std.bytes.count_byte(text, 10) + (if !text.is_empty() && !text.ends_with("\n") { 1u64 } else { 0u64 })
+        return "[empty slice; file has $total lines]"
+    }
+    if more {
+        if !out.ends_with("\n") { out.push("\n") }
+        out.push("[lines $first_shown-$last_shown; pass start_line=${last_shown + 1} for more]")
+    }
+    out
+}
+
+priv fn file_action(a: Action, expected: str = "", exclude: Option<(u64, u64)> = .None) -> str
     needs { std.sys.Fs, std.os.Libc, Metadata } fails { std.sys.IoError, jsonrpc.RpcError } {
     if a.tool == "search" {
-        let dir = workspace_dir(a.path)?
-        defer std.sys.Fs.close_quiet(move dir)
         let result = FileSearch {}
-        let depth = if a.path.is_empty() { 0u64 } else { std.bytes.count_byte(a.path, 47) + 1 }
-        search_dir(dir, a.path, a.query, depth, mut result)?
-        if result.truncated { result.output.push("[truncated]\n") }
-        if a.query.is_empty() && result.output.is_empty() { return "No visible files or directories." }
-        check_sensitive(result.output, .Source)?
-        return workspace_output(move result.output)
+        let single_file = false
+        if !a.path.is_empty() {
+            let target_res: Result<(std.os.Fd, str), std.sys.IoError> = try {
+                workspace_target(a.path) catch { jsonrpc.RpcError { .. } => fail std.sys.io(.Invalid, a.path), _ => ? }
+            }
+            if move target_res is .Ok((dir, full)) {
+                defer std.sys.Fs.close_quiet(move dir)
+                let st_res: Option<std.sys.Stat> = try std.sys.Fs.lstat(full)
+                if st_res is .Some(st) && st.kind is .File {
+                    single_file = true
+                    if st.nlink != 1 || is_excluded_file(st, exclude) {
+                        fail invalid("expected a regular file without links")
+                    }
+                    if a.query.is_empty() {
+                        result.output.push("${a.path}\n")
+                    } else {
+                        let text = workspace_text_raw(full, st, FILE_LIMIT, exclude)?
+                        check_sensitive(text, .Source)?
+                        search_matches(mut result, a.path, text, a.query)
+                    }
+                }
+            }
+        }
+        if !single_file {
+            let dir = workspace_dir(a.path)?
+            defer std.sys.Fs.close_quiet(move dir)
+            let depth = if a.path.is_empty() { 0u64 } else { std.bytes.count_byte(a.path, 47) + 1 }
+            search_dir(dir, a.path, a.query, depth, mut result, exclude)?
+        }
+        if a.query.is_empty() && result.output.is_empty() {
+            if result.truncated { return "No visible files or directories (search incomplete)." }
+            return "No visible files or directories."
+        }
+        if !a.query.is_empty() && result.output.is_empty() {
+            if result.skipped > 0 { return "No matches (${result.skipped} skipped)." }
+            if result.truncated { return "No matches (search limit reached)." }
+            return "No matches."
+        }
+        let notice = if result.skipped > 0 { "\n[truncated; ${result.skipped} skipped]" } else { "\n[truncated]" }
+        let preview = if result.truncated {
+            let bounded = workspace_output_with(move result.output, notice)
+            if !bounded.ends_with(notice) {
+                bounded.push(notice)
+                workspace_output_with(move bounded, notice)
+            } else { bounded }
+        } else {
+            workspace_output(move result.output)
+        }
+        check_sensitive(preview, .Source)?
+        return preview
     }
     let (dir, full) = workspace_target(a.path) catch {
         std.sys.IoError { .. } => fail invalid("missing or inaccessible workspace directory"),
         _ => ?,
     }
     defer std.sys.Fs.close_quiet(move dir)
-    if a.tool == "edit" { return workspace_edit(dir, full, a, expected)? }
+    if a.tool == "edit" { return workspace_edit(dir, full, a, expected, exclude)? }
     if a.tool != "read" { fail invalid("unknown file operation") }
-    workspace_output(workspace_text(full, std.sys.Fs.lstat(full)?)?)
+    let st = std.sys.Fs.lstat(full)?
+    let text = workspace_text_raw(full, st, READ_FILE_LIMIT, exclude)?
+    // Check the whole file before slicing so start_line cannot bypass headers on earlier lines.
+    check_sensitive(text, .Source)?
+    let preview = if a.start_line.is_some() || a.max_lines.is_some() {
+        workspace_output(read_lines_slice(text, a.start_line ?? 0u64, a.max_lines ?? 0u64))
+    } else {
+        workspace_output(move text)
+    }
+    check_sensitive(preview, .Source)?
+    preview
 }

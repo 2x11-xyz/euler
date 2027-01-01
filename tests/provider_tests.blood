@@ -307,14 +307,17 @@ test "source permits a quoted empty prefix but still rejects a later payload" {
     assert (try check_sensitive("${std.json.encode(scheme)} ${scheme}fake-seeded-token", .Source)).is_err()
 }
 
-test "provider usage includes cached input only once" {
+test "provider usage accepts realistic Responses fields and normalizes into strict journal Trace" {
     let stream = Stream {}
     let answer = message_item()
-    receive(mut stream, "{\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"model\":\"$RESPONSE_MODEL\",\"status\":\"completed\",\"output\":[$answer],\"usage\":{\"input_tokens\":90,\"input_tokens_details\":{\"cached_tokens\":32},\"output_tokens\":8}}}")?
+    receive(mut stream, "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_live\",\"model\":\"$RESPONSE_MODEL-2026-12-01\",\"status\":\"completed\",\"output\":[$answer],\"usage\":{\"input_tokens\":90,\"input_tokens_details\":{\"cached_tokens\":32,\"audio_tokens\":0},\"output_tokens\":8,\"output_tokens_details\":{\"reasoning_tokens\":4},\"total_tokens\":98}}}")?
     let (_, trace) = finish(move stream, 3)?
     let .Some(usage) = trace.usage else { fail invalid("missing usage") }
     let .Some(details) = usage.input_tokens_details else { fail invalid("missing input details") }
     assert usage.input_tokens == 90 && details.cached_tokens == .Some(32) && usage.output_tokens == 8
+    assert trace.response_id == .Some("resp_live") && trace.model == .Some("$RESPONSE_MODEL-2026-12-01")
+    // Journal decoding of Usage still rejects unknown fields.
+    assert (try std.json.decode<Usage>("{\"input_tokens\":90,\"output_tokens\":8,\"total_tokens\":98}")).is_err()
 }
 
 test "provider keepalives do not finish or alter a pending decision" {
@@ -325,6 +328,9 @@ test "provider keepalives do not finish or alter a pending decision" {
     receive(mut stream, "{\"type\":\"keepalive\"}")?
     assert (try finish(stream.clone(), 3)).is_err()
     receive(mut stream, completed(answer))?
+    receive(mut stream, "{\"type\":\"keepalive\"}")?
+    assert (try receive(mut stream, "{\"type\":\"keepalive\",\"item_id\":\"m1\",\"output_index\":0}")).is_err()
+    assert (try receive(mut stream, "{\"type\":\"keepalive\",\"extra\":1}")).is_err()
     let (d, _) = finish(move stream, 3)?
     assert d.claim == "A leads"
 }
@@ -334,7 +340,8 @@ test "errors, tools, malformed events and conflicting output never settle" {
     let answer = message_item()
     for event in [
         "not JSON", "[DONE]", "{\"type\":\"error\"}", "{\"type\":\"response.failed\"}", "{\"type\":\"response.incomplete\"}",
-        "{\"type\":\"response.refusal.done\"}", "{\"type\":\"response.function_call_arguments.delta\"}",
+        "{\"type\":\"response.function_call_arguments.delta\"}",
+        "{\"type\":\"response.web_search_call.in_progress\"}", "{\"type\":\"response.mcp_call.completed\"}",
         "{\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"model\":\"$RESPONSE_MODEL\",\"status\":\"failed\",\"output\":[$answer]}}",
         "{\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"model\":\"$RESPONSE_MODEL\",\"status\":\"completed\",\"error\":{},\"output\":[$answer]}}",
         done_item(0, tool), done_item(1, answer), completed("$tool,$answer"), completed("$answer,$answer"),
@@ -351,4 +358,164 @@ test "errors, tools, malformed events and conflicting output never settle" {
     assert (try receive(mut stream, completed(answer, RESPONSE_MODEL, "resp_2"))).is_err()
     assert (try receive(mut stream, completed(answer, "gpt-6.3-astra-2026-12-01"))).is_err()
     assert (try receive(mut stream, completed(message_item("B leads")))).is_err()
+}
+
+test "HTTP status classification distinguishes definitive 4xx rejections from ambiguous 408 and 5xx" {
+    assert http_failure_code(401) == 41
+    assert http_failure_code(403) == 47
+    assert http_failure_code(429) == 42
+    assert http_failure_code(400) == 43
+    assert http_failure_code(422) == 43
+    assert http_failure_code(408) == 49
+    assert http_failure_code(500) == 49
+    assert http_failure_code(502) == 49
+    assert http_failure_code(504) == 49
+    assert worker_failure(1, 41).data == .Some("\"authorization\"")
+    assert worker_failure(1, 43).data == .Some("\"client_rejected\"")
+    assert worker_failure(1, 47).data == .Some("\"client_rejected\"")
+    assert worker_failure(1, 49).data == .Some("\"provider_error\"")
+}
+
+test "empty final message still enforces single final answer and early refusal stays stream_error" {
+    let empty_msg = "{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"\"}]}"
+    let second_msg = message_item()
+    let dup = Stream {}
+    receive(mut dup, completed("$empty_msg,$second_msg"))?
+    assert (try final_text(move dup, true)).is_err()
+
+    let early = Stream {}
+    receive(mut early, "{\"type\":\"response.refusal.delta\"}")?
+    let early_err = try { let _ = final_text(move early, true)?; "" } catch {
+        jsonrpc.RpcError { data, .. } => data ?? "",
+    }
+    assert early_err == "\"stream_error\""
+
+    let done_refusal = Stream {}
+    let ref_msg = "{\"type\":\"message\",\"id\":\"m2\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"cannot\"}]}"
+    receive(mut done_refusal, "{\"type\":\"response.refusal.delta\"}")?
+    receive(mut done_refusal, completed(ref_msg))?
+    assert done_refusal.settled
+    let done_err = try { let _ = final_text(move done_refusal, true)?; "" } catch {
+        jsonrpc.RpcError { data, .. } => data ?? "",
+    }
+    assert done_err == "\"refused\""
+}
+
+test "escape-heavy prompts and context stay within 256 KiB and retain newest tool feedback" {
+    let heavy = std.text.repeat("\u{1}", 16_000)
+    let profile = coding_profile(RESPONSE_MODEL, THINKING, .None, "", true)?
+    let log = Ledger {}
+    let _ = append(mut log, .Code(.Begin { key: "k", root: "1:2:/w", prompt: heavy.clone(), profile, work: .None, autonomous: .Some(true), context: .Some(heavy.clone()), version: .Some(VERSION.clone()) }))?
+    let _ = append(mut log, .Code(.Call { retry: "" }))?
+    let _ = record(mut log, .Code(.Proposal { action: Action { tool: "finish", basis: "done", answer: "ok" }, base: "" }), .Some(Trace { attempt: .Some(2) }))?
+    let _ = append(mut log, .Code(.Turn { prompt: heavy.clone(), renewed: .Some(true) }))?
+    let _ = append(mut log, .Code(.Call { retry: "" }))?
+    let _ = record(mut log, .Code(.Proposal { action: Action { tool: "read", path: "calc.py", basis: "check" }, base: "" }), .Some(Trace { attempt: .Some(5) }))?
+    let _ = append(mut log, .Code(.Result { output: "RECENT_TOOL_FEEDBACK_VISIBLE", answer: .None }))?
+    let payload = code_input(log)?
+    assert single_json(payload)?
+    assert payload.len() <= MAX_FRAME / 4
+    assert payload.contains("RECENT_TOOL_FEEDBACK_VISIBLE")
+    let _ = coding_response_body(payload, "sys", RESPONSE_MODEL, THINKING)?
+
+    // Also test zero intermediate history entries (no trailing comma).
+    let log2 = Ledger {}
+    let _ = append(mut log2, .Code(.Begin { key: "k2", root: "1:2:/w", prompt: heavy.clone(), profile: coding_profile(RESPONSE_MODEL, THINKING, .None, "", true, .Some(1))?, work: .None, autonomous: .Some(true), context: .Some(heavy.clone()), version: .Some(VERSION.clone()) }))?
+    let _ = append(mut log2, .Code(.Call { retry: "" }))?
+    let _ = append(mut log2, .Code(.Stopped { reason: "authorization", usage: .None }))?
+    let _ = append(mut log2, .Code(.Turn { prompt: heavy, renewed: .Some(true) }))?
+    let payload2 = code_input(log2)?
+    assert single_json(payload2)?
+    assert payload2.len() <= MAX_FRAME / 4
+    assert !payload2.contains(",]")
+}
+
+test "credential-like response_id is rejected both live and on replay" {
+    let prefix = "sk-proj-"
+    let bad_id = "resp_${prefix}fake12345"
+    assert (try check_trace(Trace { response_id: .Some(bad_id.clone()) })).is_err()
+    let s = Stream {}
+    let msg = message_item()
+    receive(mut s, "{\"type\":\"response.completed\",\"response\":{\"id\":\"$bad_id\",\"model\":\"$RESPONSE_MODEL\",\"status\":\"completed\",\"output\":[$msg]}}")?
+    assert (try final_text(move s)).is_err()
+}
+
+test "replay rejects conflicting outcomes for a stream_error research attempt" {
+    let log = Ledger {}
+    let profile = live_profile(4)
+    let _ = append(mut log, .Submit(Plan { key: "k", goal: "g", tasks: ["t"], concurrency: 1, provider: .Some(profile) }))?
+    let work = dispatch(mut log, .Some(Shared { evidence: "e" }))?
+    let call_id = work.pending[0]
+    let att1 = append(mut log, .Attempt { call_id })?
+    let u = Usage { input_tokens: 10, output_tokens: 5 }
+    let _ = append(mut log, .Rejected { call_id, attempt: att1, reason: "stream_error", usage: .Some(u) })?
+
+    // Another Rejected (even non-stream_error) on the same failed attempt must be rejected.
+    let copy1 = log.clone()
+    assert (try append(mut copy1, .Rejected { call_id, attempt: att1, reason: "authorization", usage: .None })).is_err()
+
+    // A Decide referencing the same failed attempt must also be rejected.
+    let copy2 = log.clone()
+    let d = Decision { call_id, kind: "conclusion", claim: "c", basis: "b", refs: [2], terminal: true }
+    assert (try record(mut copy2, .Decide(d.clone()), .Some(Trace { attempt: .Some(att1) }))).is_err()
+
+    // Only a new Attempt can supersede the failed attempt and allow settlement.
+    let att2 = append(mut log, .Attempt { call_id })?
+    let _ = record(mut log, .Decide(move d), .Some(Trace { attempt: .Some(att2) }))?
+}
+
+test "collect preserves buffered settled usage when a provider job times out" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let line = "{\"type\":\"response.completed\",\"response\":{\"id\":\"rto\",\"model\":\"$RESPONSE_MODEL\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":42,\"output_tokens\":11}}}"
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "printf '%s\\n' '$line'"]
+        let jobs = Vec.new_linear<Job>()
+        defer stop_all(move jobs)
+        let pipes = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+        let child = std.sys.spawn_io(cmd, pipes)?
+        jobs.push_linear(Job { id: 1, child, prompt: "", started: std.sys.Clock.now(), pending: std.bytes.Bytes.new(), stream: Stream {} })
+        assert jobs[0].child.wait_within(2_000_000_000)?.is_some()
+        let wait: u64 = 0
+        let outcome = collect(mut jobs, 0, mut wait, false)?
+        assert jobs.is_empty()
+        let ok = match move outcome {
+            .Failed { id, err, usage: .Some(u), fatal } =>
+                id == 1 && fatal && err.data == .Some("\"timeout\"") && u.input_tokens == 42 && u.output_tokens == 11,
+            _ => false,
+        }
+        assert ok
+    }
+}
+
+test "Resolved is rejected after Started -> Stopped(cancelled_before_launch) with the real token" {
+    let profile = coding_profile(RESPONSE_MODEL, THINKING, .None, "", false, .Some(3))?
+    let log = Ledger {}
+    let _ = append(mut log, .Code(.Begin { key: "k", root: "1:2:/w", prompt: "fix", profile, work: .None, autonomous: .None, version: .Some(VERSION.clone()) }))?
+    let _ = append(mut log, .Code(.Call { retry: "" }))?
+    let edit = Action { tool: "edit", path: "calc.py", before: "a", after: "b", basis: "fix" }
+    let _ = record(mut log, .Code(.Proposal { action: move edit, base: "abc" }), .Some(Trace { attempt: .Some(2) }))?
+    let tok_ap = code_token(log)?
+    let _ = append(mut log, .Code(.Started { token: tok_ap, automatic: .None }))?
+
+    // Control: in-flight `cancelled` DOES accept Resolved with the exact derived code_token.
+    let inflight = log.clone()
+    let _ = append(mut inflight, .Code(.Stopped { reason: "cancelled", usage: .None }))?
+    let tok_in = code_token(inflight)?
+    let _ = append(mut inflight, .Code(.Resolved { token: tok_in, output: "Checked workspace" }))?
+
+    // Pre-launch `cancelled_before_launch` MUST reject Resolved even with the exact derived code_token.
+    let _ = append(mut log, .Code(.Stopped { reason: "cancelled_before_launch", usage: .None }))?
+    let tok_pre = code_token(log)?
+    assert (try append(mut log, .Code(.Resolved { token: tok_pre, output: "Forged" }))).is_err()
+}
+
+test "completed refusal after an empty final message still classifies as refused" {
+    let s = Stream {}
+    let empty_msg = "{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"\"}]}"
+    let ref_msg = "{\"type\":\"message\",\"id\":\"m2\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"cannot\"}]}"
+    receive(mut s, completed("$empty_msg,$ref_msg"))?
+    let err_code = try { let _ = final_text(move s, false)?; "" } catch {
+        jsonrpc.RpcError { data, .. } => data ?? "",
+    }
+    assert err_code == "\"refused\""
 }
