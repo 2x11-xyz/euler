@@ -767,6 +767,7 @@ priv fn merge_completions_usage(mut s: CompletionsState, chunk_usage: PartialUsa
         fail invalid("invalid provider usage")
     }
     s.terminal_usage = PartialUsage { input, output, cached }
+    if !s.model_checked && !is_local_provider(s.provider_id) { return }
     if input is .Some(inp) && output is .Some(out) {
         let details: Option<InputDetails> = if cached is .Some(n) {
             .Some(InputDetails { cached_tokens: .Some(n) })
@@ -1288,7 +1289,9 @@ priv fn parse_gemini_usage(doc: std.json.Cursor) -> PartialGeminiUsage fails { s
     PartialGeminiUsage { prompt, candidates, thoughts, cached, total }
 }
 
-priv fn gemini_event(mut s: GeminiState, line: [u8], failed: bool) needs { Output } fails { std.sys.IoError, Error } {
+// Return provider failure only after accounting, so the transport snapshots the
+// latest validated usage before emitting an incomplete response.
+priv fn gemini_event(mut s: GeminiState, line: [u8], failed: bool) -> bool needs { Output } fails { std.sys.IoError, Error } {
     try {
         let doc = wire_object(line)?
         let errored = failed || has_provider_error(doc)?
@@ -1312,6 +1315,12 @@ priv fn gemini_event(mut s: GeminiState, line: [u8], failed: bool) needs { Outpu
             emit_canonical_created(s.id, s.model)?
             s.created = true
         }
+        let chunk_usage = parse_gemini_usage(doc)?
+        if errored {
+            s.has_terminal = true
+            merge_gemini_usage(mut s, chunk_usage)?
+            return true
+        }
         if doc.get_field("promptFeedback")? is .Some(pf) && !is_null_cursor(pf) {
             if opt_str(pf, "blockReason")? is .Some(br) && !br.is_empty() {
                 if s.has_terminal { fail invalid("duplicate Gemini terminal state") }
@@ -1322,7 +1331,6 @@ priv fn gemini_event(mut s: GeminiState, line: [u8], failed: bool) needs { Outpu
         }
         // Only promote usage reported on or after a terminal finishReason/blockReason chunk;
         // pre-terminal intermediate usageMetadata must never become final billing evidence.
-        let chunk_usage = parse_gemini_usage(doc)?
         if doc.get_field("candidates")? is .Some(raw_cands) && !is_null_cursor(raw_cands) {
             let cands = raw_cands
             if cands.next_elem()? is .Some(cand) {
@@ -1427,9 +1435,8 @@ priv fn gemini_event(mut s: GeminiState, line: [u8], failed: bool) needs { Outpu
                 }
             }
         }
-        if errored { s.has_terminal = true }
         if s.has_terminal { merge_gemini_usage(mut s, chunk_usage)? }
-        if errored { fail stop_error("provider_error", "Gemini returned a streaming error") }
+        false
     } catch {
         std.json.Bad { .. } => fail stop_error("parse_error", "malformed Gemini event"),
         _ => ?,
@@ -1444,6 +1451,7 @@ priv fn merge_gemini_usage(mut s: GeminiState, chunk_usage: PartialGeminiUsage)
     let cached = merge_opt_u64(s.terminal_usage.cached, chunk_usage.cached)?
     let total = merge_opt_u64(s.terminal_usage.total, chunk_usage.total)?
     s.terminal_usage = PartialGeminiUsage { prompt, candidates, thoughts, cached, total }
+    if !s.model_checked { return }
     let output = (candidates ?? 0) + (thoughts ?? 0)
     if total is .Some(all) && all < (prompt ?? 0) + output { fail invalid("invalid provider usage") }
     let .Some(inp) = prompt else { return }

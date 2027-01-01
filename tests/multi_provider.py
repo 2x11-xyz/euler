@@ -2031,6 +2031,35 @@ def test_conflicting_partial_usage(code_sys):
         assert branches == dict(g_pc1=2, g_pc2=2, m_pc1=2, m_pc2=2), branches
 
 
+def test_error_frame_billing(code_sys):
+    def handler(req, _n):
+        return 200, 'text/event-stream', payload
+
+    with LocalServer(handler) as srv:
+        model = 'google/gemini-2.5-flash'
+        head = dict(modelVersion='gemini-2.5-flash', responseId='g')
+        counts = dict(promptTokenCount=20, candidatesTokenCount=6)
+        start = sse(dict(**head, candidates=[dict(finishReason='STOP')], usageMetadata=counts))
+        for prefix in (b'', b'event: error\n'):
+            for prior in (b'', start):
+                usage = dict(thoughtsTokenCount=7)
+                if not prior:
+                    usage.update(counts)
+                payload = prior + prefix + sse(dict(**head, error={}, candidates=[dict(finishReason='ERROR')],
+                                                    usageMetadata=usage))
+                result = _worker(srv, code_sys, model, GEMINI, expected=49)
+                _assert_stream_error(result, _usage(20, 13))
+                assert _last(result)['response']['usage'] == _usage(20, 13)
+                _assert_stream_rejected(_stream(srv, GEMINI, model=model))
+        for model, env, fields in [(model, GEMINI, dict(usageMetadata=counts)),
+                                   ('groq/llama-3.3-70b-versatile', GROQ,
+                                    dict(usage=dict(prompt_tokens=20, completion_tokens=6)))]:
+            for payload in (sse(dict(error={}, **fields)), b'event: error\ndata: server failed\n\n',
+                            b'event: error\ndata: []\n\n'):
+                result = _worker(srv, code_sys, model, env, expected=49)
+                assert not _metadata(result) and 'response.completed' not in result.stdout
+
+
 def test_gemini_truncated_totals(code_sys):
     def handler(req, _n):
         thought = dict(content=dict(parts=[dict(text='reason', thought=True)]), finishReason='MAX_TOKENS')
@@ -2845,6 +2874,7 @@ if __name__ == '__main__':
         test_dual_usage_fields(code_sys)
         test_usage_across_completions_chunks(code_sys)
         test_conflicting_partial_usage(code_sys)
+        test_error_frame_billing(code_sys)
         test_gemini_truncated_totals(code_sys)
         test_gemini_thought_totals(code_sys)
         test_gemini_complementary_usage(code_sys)

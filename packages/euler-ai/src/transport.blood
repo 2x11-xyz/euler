@@ -33,6 +33,7 @@ priv fn read_events(mut stream: http.HttpStream, consume: (str, bool) -> () fail
             // Only translated workers may decode a named error to recover billing.
             // Never forward its payload as Responses data or emit successful text.
             if mode == .Worker && !done && !event.data.is_empty() && event.data.len() <= MAX_FRAME {
+                let _ = wire_object(event.data) ?? return 49
                 consume(event.data, true)?
             }
             return 49
@@ -184,10 +185,11 @@ pub fn transmit_provider(spec: TransmitSpec, move config: http.StreamConfig = .{
             .GoogleGemini => {
                 let state = GeminiState { provider_id: spec.info.id.clone(), expected_model: spec.model_id.clone(), text_mode: spec.text_mode }
                 let rc = read_events(mut stream, { line, failed =>
-                    gemini_event(mut state, line, failed)?
+                    let errored = gemini_event(mut state, line, failed)?
                     observed_id = state.id.clone()
                     observed_model = state.model.clone()
                     if state.has_terminal && state.usage.is_some() { observed_usage = state.usage.clone() }
+                    if errored { fail stop_error("provider_error", "Gemini returned a streaming error") }
                 }, mode)?
                 if rc != 0 { rc } else { gemini_finish(move state)?; 0u8 }
             },
