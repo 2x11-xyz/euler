@@ -4,7 +4,7 @@ namespace euler
 priv struct Control {
     log: Ledger = Ledger {}, live_key: Option<str> = .None,
     classifier_keys: Vec<str> = [],
-    auth_error: Option<str> = .None, code_root: str = "", ask: bool = false,
+    provider_auth: ProviderAuth = ProviderAuth {}, code_root: str = "", ask: bool = false,
     project_context: Option<str> = .None,
     journal_id: Option<(u64, u64)> = .None,
     running: bool = false, failure: Option<str> = .None,
@@ -84,8 +84,11 @@ priv fn control(mut c: Control, req: jsonrpc.RequestView) fails { jsonrpc.RpcErr
         if req.method_eq("classify") {
             submit_classifier(mut c.log, req.params_raw, c.classifier_keys)?
         } else {
-            if c.auth_error is .Some(msg) { fail invalid(msg.clone()) }
-            c.log = new_live(key.clone(), req.decode_params<Spec>()?)?
+            let next = new_live(key.clone(), req.decode_params<Spec>()?, c.provider_auth)?
+            if plan(next)?.provider is .Some(profile) {
+                if check_provider_auth(c.provider_auth, profile.model) is .Some(msg) { fail invalid(msg) }
+            }
+            c.log = move next
         }
     } else {
         if c.running { fail invalid("already running") }
@@ -100,7 +103,10 @@ priv fn control(mut c: Control, req: jsonrpc.RequestView) fails { jsonrpc.RpcErr
             let _ = append(mut c.log, .BudgetExhausted)?
             fail invalid("not enough attempts to finish the remaining calls and synthesis; no new work started")
         }
-        if c.auth_error is .Some(msg) { fail invalid(msg.clone()) }
+        if plan(c.log)?.provider is .Some(profile) {
+            if check_provider_auth(c.provider_auth, profile.model) is .Some(msg) { fail invalid(msg) }
+            check_pinned_endpoint(c.provider_auth, profile)?
+        }
     }
     c.failure = .None
     c.running = true

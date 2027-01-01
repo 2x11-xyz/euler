@@ -222,7 +222,7 @@ priv fn live_rpc(path: str, program: str, code: bool) -> u8
                 return 0
             }
             feed(mut pending, chunk.view_of(), MAX_FRAME, { frame =>
-                c.auth_error = auth_error_for(program)
+                c.provider_auth = inspect_provider_auth(program)
                 if code && c.log.entries.is_empty() && is_start_frame(frame) {
                     c.project_context = load_project_context()
                 }

@@ -39,9 +39,10 @@ def interrupt(proc):
 
 def run(root, live, api_key=False):
     if live:
-        env = dict(os.environ)
-        if not api_key:
-            env.pop('OPENAI_API_KEY', None)
+        env = {k: v for k, v in os.environ.items() if k in ('HOME', 'PATH', 'USER', 'LANG', 'LC_ALL', 'TMPDIR', 'SSL_CERT_FILE', 'SSL_CERT_DIR')}
+        env['EULER_MODEL'] = 'openai/gpt-6.3-astra'
+        if api_key and 'OPENAI_API_KEY' in os.environ:
+            env['OPENAI_API_KEY'] = os.environ['OPENAI_API_KEY']
     else:
         env = offline(root, 3, 4)
     binary = BIN if live else FIXTURE

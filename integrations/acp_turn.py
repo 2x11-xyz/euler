@@ -139,7 +139,7 @@ async def run_turn(session, text, update, ask, options, on_started) -> str:
                 status["state"] == "failed" and status.get("failure") == _BUDGET) or (
                 status["state"] in ("ready", "checkpoint") and status.get("stop_reason") in ("cancelled", "cancelled_before_launch")) or (
                 status["state"] in ("ready", "failed", "checkpoint") and status.get("stop_reason") in (
-                    "refused", "authorization", "usage_limit", "client_rejected", "preflight_error")):
+                    "refused", "authorization", "usage_limit", "client_rejected", "preflight_error", "connection", "output_limit")):
             await call("prompt", prompt=text, cursor=cursor)
         else:
             raise RuntimeError("Session is not ready for a prompt")

@@ -4,19 +4,10 @@ namespace euler
 // A worker is this same executable, not a shell command or an agent runtime.
 priv const SELF: str = "/proc/self/exe"
 priv const RESPONSES_URL: str = "https://api.openai.com/v1/responses"
-priv const LOGIN_REQUIRED: str = "Sign in with ChatGPT (run euler login) or set OPENAI_API_KEY"
-
-priv fn auth_error_for(program: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if program != SELF { return .None }
-    match chat_session_status() {
-        .Present => .None,
-        .Inaccessible => .Some(CHAT_PERMS_ERROR.clone()),
-        .Absent => if api_token("OPENAI_API_KEY").is_some() { .None } else { .Some(LOGIN_REQUIRED.clone()) },
-    }
-}
+priv const LOGIN_REQUIRED: str = "Sign in with ChatGPT (run euler login), set OPENAI_API_KEY, or configure another provider (run euler providers)"
 
 priv fn has_auth() -> bool needs { std.sys.Env, std.sys.Fs } {
-    auth_error_for(SELF).is_none()
+    interactive_ready()
 }
 
 priv fn oauth_failure(body: str) -> jsonrpc.RpcError {
@@ -67,16 +58,36 @@ priv fn api_token(name: str) -> Option<str> needs { std.sys.Env } {
 
 priv enum Delivery { Classifier, Worker(str), Text(str) }
 
-priv fn read_events(mut stream: http.HttpStream, consume: str -> () fails E) -> u8
+priv struct TransmitSpec {
+    info: ProviderInfo,
+    url: str,
+    token: str,
+    alt_auth: bool,
+    body: str,
+    model_id: str,
+    session: str,
+    text_mode: bool,
+}
+
+priv fn read_events(mut stream: http.HttpStream, consume: str -> () fails E, allow_multiline: bool = false) -> u8
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError, E } {
     let parser = http.SseParser.new()
     let done = false
     while stream.next_sse(mut parser)? is .Some(event) {
+        if event.event == "error" { return 49 }
         if done { return 44 }
         if event.data == "[DONE]" { done = true; continue }
-        // Each wire event is one JSON value. Never let a data field forge another frame.
-        if event.data.len() > MAX_FRAME || event.data.contains("\n") || event.data.contains("\r") { return 44 }
+        // Each wire event is one JSON value. On raw Responses forwarding, forbid CR/LF so
+        // a data field can never forge another line; translated adapters validate JSON via wire_object().
+        if event.data.len() > MAX_FRAME { return 44 }
+        if !allow_multiline && (event.data.contains("\n") || event.data.contains("\r")) { return 44 }
         consume(event.data)?
+    }
+    // Fail closed if the stream disconnected mid-event before the terminating blank line.
+    let tail = std.text.from_utf8_lossy(parser.line.view_of())
+    if parser.event_type == "error" || tail == "event: error" || tail == "event:error" { return 49 }
+    if parser.has_data || !parser.event_type.is_empty() || (!tail.is_empty() && !tail.starts_with(":")) {
+        return 44
     }
     0
 }
@@ -84,6 +95,7 @@ priv fn read_events(mut stream: http.HttpStream, consume: str -> () fails E) -> 
 priv fn transmit(url: str, token: str, body: str, delivery: Delivery, move config: http.StreamConfig = .{}) -> u8
     needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError } {
+    let opened = false
     try {
         let classifier = delivery is .Classifier
         let timeout: u64 = if classifier { 15_000 } else { 600_000 }
@@ -95,6 +107,7 @@ priv fn transmit(url: str, token: str, body: str, delivery: Delivery, move confi
         if delivery is .Worker(session) && !session.is_empty() { req = req.with_header("session-id", session)? }
         config.max_body_bytes = .Some(if classifier { MAX_FRAME } else { 8 * MAX_FRAME })
         let stream = http.HttpStream.open(req, config)?
+        opened = true
         defer http.HttpStream.close(move stream)
         let status = stream.status()
         if classifier {
@@ -123,10 +136,203 @@ priv fn transmit(url: str, token: str, body: str, delivery: Delivery, move confi
         http.InvalidHeader.EmptyBearerToken => 41u8,
         http.InvalidHeader.BadNameByte { .. } => 41u8,
         http.InvalidHeader.BadValueByte { .. } => 41u8,
-        http.ClientError.Request { .. } => 45u8,
+        http.ClientError.Request { kind, .. } => if !opened { pretransmission_code(kind) } else { 45u8 },
         http.ClientError.Response { .. } => 46u8,
         _ => ?,
     }
+}
+
+priv fn pretransmission_code(kind: http.RequestError) -> u8 {
+    // Only errors that provably occur before TCP connection/request transmission.
+    // RequestError.Tls (can occur on reads/writes), RequestError.Downgrade (post-POST redirect),
+    // and Header/Idle/Total timeouts stay uncertain (45).
+    match kind {
+        .Connect { .. } | .Dns { .. } | .Timeout { phase: .Connect } |
+        .InvalidUrl { .. } | .InvalidHeader { .. } | .Insecure | .PrivateAddress { .. } => 51u8,
+        _ => 45u8,
+    }
+}
+
+priv fn transmit_provider(spec: TransmitSpec, move config: http.StreamConfig = .{}) -> u8
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    if spec.info.api == .OpenAiResponses {
+        let delivery = if spec.text_mode { Delivery.Text(spec.model_id.clone()) } else { Delivery.Worker(spec.session.clone()) }
+        return transmit(spec.url, spec.token, spec.body, delivery, move config)?
+    }
+    let opened = false
+    let observed_id = ""
+    let observed_model = ""
+    let observed_usage: Option<Usage> = .None
+    let code = try {
+        let timeout: u64 = 600_000
+        let req = http.ClientRequest.post(spec.url).with_text_body(spec.body)
+            .with_timeout(.{ total_ms: timeout, headers_ms: timeout, idle_ms: timeout })
+            .with_header("Content-Type", "application/json")?
+            .with_header("Accept", "text/event-stream")?
+        match spec.info.api {
+            .AnthropicMessages => {
+                req = req.with_header("anthropic-version", "2023-06-01")?
+                if spec.alt_auth { req = req.with_bearer(spec.token)? }
+                else { req = req.with_header("x-api-key", spec.token)? }
+            },
+            .GoogleGemini => {
+                req = req.with_header("x-goog-api-key", spec.token)?
+            },
+            .OpenAiCompletions => {
+                if !spec.token.is_empty() { req = req.with_bearer(spec.token)? }
+                if (spec.info.id == "opencode-go" || spec.info.id == "opencode") && !spec.session.is_empty() {
+                    req = req.with_header("x-opencode-session", spec.session)?
+                }
+                if spec.info.id == "openrouter" {
+                    req = req.with_header("HTTP-Referer", "https://github.com/2x11-xyz/euler")?
+                    req = req.with_header("X-Title", "Euler")?
+                }
+            },
+            .OpenAiResponses => {},
+        }
+        config.max_body_bytes = .Some(8 * MAX_FRAME)
+        let stream = http.HttpStream.open(req, config)?
+        opened = true
+        defer http.HttpStream.close(move stream)
+        let status = stream.status()
+        if status != 200 { return http_failure_code(status) }
+        match spec.info.api {
+            .OpenAiCompletions => {
+                let state = CompletionsState { provider_id: spec.info.id.clone(), expected_model: spec.model_id.clone(), text_mode: spec.text_mode }
+                let rc = read_events(mut stream, { line =>
+                    completions_event(mut state, line)?
+                    observed_id = state.id.clone()
+                    observed_model = state.model.clone()
+                    if state.has_terminal && state.usage.is_some() { observed_usage = state.usage.clone() }
+                }, true)?
+                if rc != 0 { rc } else { completions_finish(move state)?; 0u8 }
+            },
+            .AnthropicMessages => {
+                let state = AnthropicState { provider_id: spec.info.id.clone(), expected_model: spec.model_id.clone(), text_mode: spec.text_mode }
+                let rc = read_events(mut stream, { line =>
+                    anthropic_event(mut state, line)?
+                    observed_id = state.id.clone()
+                    observed_model = state.model.clone()
+                    if state.final_usage.is_some() { observed_usage = state.final_usage.clone() }
+                }, true)?
+                if rc != 0 { rc } else { anthropic_finish(move state)?; 0u8 }
+            },
+            .GoogleGemini => {
+                let state = GeminiState { provider_id: spec.info.id.clone(), expected_model: spec.model_id.clone(), text_mode: spec.text_mode }
+                let rc = read_events(mut stream, { line =>
+                    gemini_event(mut state, line)?
+                    observed_id = state.id.clone()
+                    observed_model = state.model.clone()
+                    if state.has_terminal && state.usage.is_some() { observed_usage = state.usage.clone() }
+                }, true)?
+                if rc != 0 { rc } else { gemini_finish(move state)?; 0u8 }
+            },
+            .OpenAiResponses => 0u8,
+        }
+    } catch {
+        jsonrpc.RpcError { data: .Some("\"provider_error\""), .. } => 49u8,
+        jsonrpc.RpcError { data: .Some("\"output_limit\""), .. } => 49u8,
+        jsonrpc.RpcError { .. } => 44u8,
+        http.InvalidHeader.EmptyName => 41u8,
+        http.InvalidHeader.EmptyBearerToken => 41u8,
+        http.InvalidHeader.BadNameByte { .. } => 41u8,
+        http.InvalidHeader.BadValueByte { .. } => 41u8,
+        http.ClientError.Request { kind, .. } => if !opened { pretransmission_code(kind) } else { 45u8 },
+        http.ClientError.Response { .. } => 46u8,
+        _ => ?,
+    }
+    if code != 0 && !spec.text_mode && observed_usage.is_some() {
+        // Preserve observed billing evidence without settling or accepting any answer.
+        emit_canonical_incomplete(observed_id, observed_model, observed_usage, "stream_error")?
+    }
+    code
+}
+
+priv fn build_worker_body(info: ProviderInfo, req: WirePrompt) -> str fails { std.json.Bad, jsonrpc.RpcError } {
+    match info.api {
+        .OpenAiResponses => if req.coding {
+            coding_response_body(req.prompt, req.instructions, req.model_id, req.thinking)?
+        } else {
+            response_body(req.prompt, req.instructions, req.model_id, req.thinking)
+        },
+        .OpenAiCompletions => completions_request_body(info, req)?,
+        .AnthropicMessages => anthropic_request_body(req)?,
+        .GoogleGemini => gemini_request_body(req)?,
+    }
+}
+
+priv struct WorkerCall {
+    mode: str,
+    model_arg: str,
+    thinking: str,
+    override_url: str = "",
+    override_cfg: Option<http.StreamConfig> = .None,
+    fixture_token: Option<str> = .None,
+    fixture_alt_auth: bool = false,
+}
+
+priv fn run_provider_worker(call: WorkerCall) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
+    fails { std.sys.IoError } {
+    let data = std.sys.Stdio.read_all_bytes(MAX_FRAME) catch {
+        std.sys.IoError { .. } => return 48,
+    }
+    let prompt = data.to_str() catch { std.Malformed { .. } => return 48 }
+    let instructions = match call.mode {
+        "--live-code" => pinned_system(std.sys.Env.var("EULER_CODE_SYSTEM") ?? "") catch { jsonrpc.RpcError { .. } => return 48 },
+        "--live-responses" | "--live-delegate" => system_for(call.mode == "--live-delegate"),
+        _ => return 48,
+    }
+    let canonical = selected_model(call.model_arg, call.thinking) catch { jsonrpc.RpcError { .. } => return 48 }
+    let (provider_id, model_id) = split_canonical_model(canonical) catch { jsonrpc.RpcError { .. } => return 48 }
+    if provider_id == "openai" && call.model_arg != model_id && call.model_arg != canonical { return 48 }
+    if provider_id != "openai" && call.model_arg != canonical { return 48 }
+    let .Some(info) = provider_info(provider_id) else { return 48 }
+    let token = ""
+    let alt_auth = false
+    if call.fixture_token is .Some(ftok) {
+        token = ftok.clone()
+        alt_auth = call.fixture_alt_auth
+    } else if info.id == "openai" {
+        token = match chat_session_status() {
+            .Inaccessible => return 50,
+            .Present => access_token() catch {
+                jsonrpc.RpcError { .. } => return 41,
+                std.sys.IoError { .. } => return 50,
+            },
+            .Absent => if api_token("OPENAI_API_KEY") is .Some(key) {
+                key
+            } else {
+                return 41
+            },
+        }
+    } else {
+        let (t, alt) = provider_token(info) catch { jsonrpc.RpcError { .. } => return 41 }
+        token = move t
+        alt_auth = alt
+    }
+    let (url, cfg) = if !call.override_url.is_empty() {
+        (call.override_url.clone(), call.override_cfg ?? .{ allow_http: true, allow_private_ips: true })
+    } else {
+        provider_endpoint(info, model_id) catch { jsonrpc.RpcError { .. } => return 48 }
+    }
+    let req = WirePrompt {
+        prompt: move prompt,
+        instructions: move instructions,
+        model_id: model_id.clone(),
+        thinking: call.thinking.clone(),
+        coding: call.mode == "--live-code",
+    }
+    let body = build_worker_body(info, req) catch {
+        std.json.Bad { .. } => return 48,
+        jsonrpc.RpcError { .. } => return 48,
+    }
+    let session = if call.mode == "--live-code" { std.sys.Env.var("EULER_CODE_SESSION") ?? "" } else { "" }
+    let spec = TransmitSpec {
+        info, url, token, alt_auth, body, model_id, session, text_mode: false,
+    }
+    transmit_provider(spec, move cfg)?
 }
 
 priv fn network(args: Vec<str>) -> u8
@@ -134,43 +340,19 @@ priv fn network(args: Vec<str>) -> u8
     fails { std.sys.IoError, jsonrpc.RpcError } {
     if args.len() == 1 && args[0] == "logout" { return logout()? }
     if args.len() == 1 && args[0] == "models" { return list_models()? }
+    if args.len() == 2 && args[0] == "models" { return list_provider_models(args[1])? }
     if args.len() != 3 { return 48 }
-    let data = std.sys.Stdio.read_all_bytes(MAX_FRAME) catch {
-        std.sys.IoError { .. } => return 48,
-    }
-    let prompt = data.to_str() catch { std.Malformed { .. } => return 48 }
     if args[0] == "--live-classifier" {
+        let data = std.sys.Stdio.read_all_bytes(MAX_FRAME) catch {
+            std.sys.IoError { .. } => return 48,
+        }
+        let prompt = data.to_str() catch { std.Malformed { .. } => return 48 }
         let (url, _) = classifier_route(args[1])?
         if args[2] != url { return 48 }
         let .Some(token) = api_token("EULER_TOKEN") else { return 41 }
         return transmit(url, token, prompt, .Classifier)?
     }
-    let instructions = match args[0] {
-        "--live-code" => pinned_system(std.sys.Env.var("EULER_CODE_SYSTEM") ?? "") catch { jsonrpc.RpcError { .. } => return 48 },
-        "--live-responses" | "--live-delegate" => system_for(args[0] == "--live-delegate"),
-        _ => return 48,
-    }
-    let model = selected_model(args[1], args[2]) catch { jsonrpc.RpcError { .. } => return 48 }
-    if model != "openai/${args[1]}" { return 48 }
-    let token = match chat_session_status() {
-        .Inaccessible => return 50,
-        .Present => access_token() catch {
-            jsonrpc.RpcError { .. } => return 41,
-            std.sys.IoError { .. } => return 50,
-        },
-        .Absent => if api_token("OPENAI_API_KEY") is .Some(key) {
-            key
-        } else {
-            return 41
-        },
-    }
-    let body = if args[0] == "--live-code" {
-        coding_response_body(prompt, instructions, args[1], args[2]) catch {
-            std.json.Bad { .. } => return 48,
-        }
-    } else { response_body(prompt, instructions, args[1], args[2]) }
-    let session = if args[0] == "--live-code" { std.sys.Env.var("EULER_CODE_SESSION") ?? "" } else { "" }
-    transmit(RESPONSES_URL, token, body, .Worker(move session))?
+    run_provider_worker(WorkerCall { mode: args[0].clone(), model_arg: args[1].clone(), thinking: args[2].clone() })?
 }
 
 priv fn http_failure_code(status: u16) -> u8 {
@@ -183,14 +365,15 @@ priv fn http_failure_code(status: u16) -> u8 {
 }
 
 priv fn worker_failure(id: u64, code: u8) -> jsonrpc.RpcError {
-    if code == 41 { return stop_error("authorization", "OpenAI authorization failed; run euler login or check OPENAI_API_KEY") }
-    if code == 48 { return stop_error("preflight_error", "invalid Responses worker input") }
+    if code == 41 { return stop_error("authorization", "provider authorization failed; check euler login or your provider API key") }
+    if code == 48 { return stop_error("preflight_error", "invalid provider worker input") }
     if code == 50 { return stop_error("preflight_error", CHAT_PERMS_ERROR.clone()) }
-    if code == 47 { return stop_error("client_rejected", "OpenAI plan or policy does not allow this request") }
-    if code == 42 { return stop_error("usage_limit", "OpenAI or ChatGPT usage limit reached") }
-    if code == 43 { return stop_error("client_rejected", "Responses request rejected; check model and account access") }
-    if code == 49 { return stop_error("provider_error", "OpenAI server error; the call may have used quota") }
-    if code == 44 { return stop_error("framing_error", "invalid Responses event framing") }
-    if code == 45 || code == 46 { return stop_error("transport_error", "Responses HTTPS connection failed") }
+    if code == 51 { return stop_error("connection", "cannot connect to provider endpoint; verify the server is running and reachable") }
+    if code == 47 { return stop_error("client_rejected", "provider plan or policy does not allow this request") }
+    if code == 42 { return stop_error("usage_limit", "provider rate or usage limit reached") }
+    if code == 43 { return stop_error("client_rejected", "provider rejected request; check model ID and account access") }
+    if code == 49 { return stop_error("provider_error", "provider server error; the call may have used quota") }
+    if code == 44 { return stop_error("framing_error", "invalid provider stream framing") }
+    if code == 45 || code == 46 { return stop_error("transport_error", "provider HTTP connection failed") }
     stop_error("worker_exit", "provider call $id failed")
 }

@@ -5,31 +5,82 @@ namespace euler
 priv struct TextRequest {
     input: str,
     instructions: str = "",
-    model: str = RESPONSE_MODEL,
+    @std.Json(raw)
+    model: str = "",
     thinking: str = "low",
     max_output_tokens: u64 = 4096,
 }
 
 // One process owns the connection. Terminating it cancels even a silent stream.
-priv fn stream_text(url: str, move config: http.StreamConfig = .{}) -> u8
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
+priv fn stream_text(override_origin: str = "", move override_cfg: Option<http.StreamConfig> = .None) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
     fails { std.sys.IoError, jsonrpc.RpcError } {
-    let .Some(token) = api_token("OPENAI_API_KEY") else { fail invalid("--stream requires OPENAI_API_KEY") }
     let data = std.sys.Stdio.read_all_bytes(MAX_FRAME) catch {
         std.sys.IoError { kind: .Invalid, .. } => fail invalid("request exceeds 1 MiB"),
         _ => ?,
     }
     let request = std.json.decode_bytes<TextRequest>(data.view_of()) catch {
-        std.json.Bad { .. } => fail invalid("expected one JSON text request on stdin"),
+        std.json.Bad { .. } => {
+            let has_any_key = false
+            for name in PROVIDER_KEY_ENVS {
+                if api_token(name).is_some() { has_any_key = true }
+            }
+            if !has_any_key {
+                fail invalid("--stream requires OPENAI_API_KEY (or specify a configured provider model)")
+            }
+            fail invalid("expected one JSON text request on stdin")
+        },
     }
-    let model = selected_model(request.model, request.thinking, true)?
-    let body = text_body(request, model[7..])?
-    let code = transmit(url, token, body, .Text(model[7..].clone()), move config)?
-    if code == 41 || code == 47 { fail invalid("OpenAI API authorization failed") }
-    if code == 42 { fail invalid("OpenAI API usage limit reached") }
-    if code == 43 || code == 49 { fail invalid("OpenAI API request failed") }
-    if code == 44 { fail invalid("invalid or incomplete OpenAI text stream") }
-    if code != 0 { fail invalid("OpenAI API connection failed") }
+    let requested_model = decode_opt_model(request.model, resolve_default_model(SELF, false))?
+    let canonical = selected_model(requested_model, request.thinking, true)?
+    let (provider_id, model_id) = split_canonical_model(canonical)?
+    let .Some(info) = provider_info(provider_id) else { fail invalid("unsupported provider") }
+    if request.input.trim().is_empty() { fail invalid("missing text input") }
+    if request.max_output_tokens < 16 || request.max_output_tokens > 16384 {
+        fail invalid("max_output_tokens must be between 16 and 16384")
+    }
+    let (token, alt_auth) = if info.id == "openai" {
+        let .Some(key) = api_token("OPENAI_API_KEY") else { fail invalid("--stream requires OPENAI_API_KEY") }
+        (move key, false)
+    } else {
+        provider_token(info)?
+    }
+    let (url, cfg) = if !override_origin.is_empty() {
+        let path = match info.api {
+            .OpenAiResponses => "/v1/responses",
+            .OpenAiCompletions => "/v1/chat/completions",
+            .AnthropicMessages => "/v1/messages",
+            .GoogleGemini => "/v1beta/models/$model_id:streamGenerateContent?alt=sse",
+        }
+        ("$override_origin$path", override_cfg ?? .{})
+    } else {
+        provider_endpoint(info, model_id)?
+    }
+    let body = if info.api == .OpenAiResponses {
+        text_body(request, model_id)?
+    } else {
+        let wp = WirePrompt {
+            prompt: request.input,
+            instructions: request.instructions,
+            model_id: model_id.clone(),
+            thinking: request.thinking,
+            coding: false,
+            max_output_tokens: .Some(request.max_output_tokens),
+        }
+        build_worker_body(info, wp) catch {
+            std.json.Bad { .. } => fail invalid("failed to encode stream request"),
+            _ => ?,
+        }
+    }
+    let spec = TransmitSpec {
+        info, url, token, alt_auth, body, model_id, session: "", text_mode: true,
+    }
+    let code = transmit_provider(spec, move cfg)?
+    if code == 41 || code == 47 { fail invalid("provider API authorization failed") }
+    if code == 42 { fail invalid("provider API usage limit reached") }
+    if code == 43 || code == 49 { fail invalid("provider API request failed") }
+    if code == 44 { fail invalid("invalid or incomplete provider text stream") }
+    if code != 0 { fail invalid("provider API connection failed") }
     0
 }
 

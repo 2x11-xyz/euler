@@ -125,7 +125,7 @@ priv fn record_stop(mut c: Control, reason: str) fails { jsonrpc.RpcError } {
         // Never spend its resolution or remaining call slots on diagnostics.
         let reserved = 4 * (call_limit(c.log) - c.log.turn_attempts)
         if !(last is .Call { .. }) && c.log.entries.len() + 2 + reserved > MAX_ENTRIES { return }
-        let settled: Option<bool> = if reason == "refused" && settled_resp && last is .Call { .. } { .Some(true) } else { .None }
+        let settled: Option<bool> = if (reason == "refused" || reason == "output_limit") && settled_resp && last is .Call { .. } { .Some(true) } else { .None }
         let _ = append(mut c.log, .Code(.Stopped { reason: reason.clone(), usage: move usage, settled }))?
     }
 }
@@ -163,11 +163,14 @@ priv fn pinned_system(system: str) -> str fails { jsonrpc.RpcError } {
     system.clone()
 }
 
-priv fn coding_profile(model: str, thinking: str, work: Option<Work>, pinned: str = "", automatic: bool = false, max_calls: Option<u64> = .None) -> Profile fails { jsonrpc.RpcError } {
+priv fn coding_profile(model: str, thinking: str, work: Option<Work>, pinned: str = "", automatic: bool = false, max_calls: Option<u64> = .None, endpoint: Option<str> = .None) -> Profile fails { jsonrpc.RpcError } {
     let system = if pinned.is_empty() { code_system(automatic) } else { pinned_system(pinned)? }
     let limit = initial_limit(work, max_calls)
     if limit == 0 || limit > 100 { fail invalid("max_calls must be between 1 and 100") }
-    Profile { model: selected_model(model, thinking)?, thinking: thinking.clone(), system: move system, max_attempts: .Some(limit) }
+    let canonical = selected_model(model, thinking)?
+    let p = Profile { model: move canonical, thinking: thinking.clone(), system: move system, max_attempts: .Some(limit), endpoint: endpoint.clone() }
+    check_profile_endpoint(p)?
+    p
 }
 
 // The grant is scoped to Begin. A follow-up never inherits work grants.
@@ -282,8 +285,10 @@ priv fn code_finished(log: Ledger) -> bool {
 // Keep legacy `request_rejected`, `validation_error`, `worker_exit`, `cancelled`, and legacy unbilled `refused` stops uncertain.
 priv fn settled_refusal(log: Ledger) -> bool {
     if log.entries.is_empty() { return false }
-    if log.entries[log.entries.len() - 1].event is .Code(.Stopped { reason: "refused", usage, settled }) {
-        return settled == .Some(true) || usage.is_some()
+    if log.entries[log.entries.len() - 1].event is .Code(.Stopped { reason, usage, settled }) {
+        if reason == "refused" || reason == "output_limit" {
+            return settled == .Some(true) || (reason == "refused" && usage.is_some())
+        }
     }
     false
 }
@@ -294,7 +299,7 @@ priv fn settled_call_stop(log: Ledger) -> bool {
     if log.entries[log.entries.len() - 1].event is .Code(.Stopped { reason, usage, .. }) {
         if usage.is_none() {
             return match reason {
-                "authorization" | "usage_limit" | "client_rejected" | "preflight_error" | "cancelled_before_launch" => true,
+                "authorization" | "usage_limit" | "client_rejected" | "preflight_error" | "connection" | "cancelled_before_launch" => true,
                 _ => false,
             }
         }
@@ -361,6 +366,7 @@ priv fn check_step(mut log: Ledger, s: Coding, trace: Option<Trace>) fails { jso
             key.len() + root.len() > MAX_TEXT || prompt.len() > MAX_TEXT || profile.system.len() > MAX_TEXT {
             fail invalid("invalid coding prompt or journal")
         }
+        check_profile_endpoint(profile)?
         check_sensitive(prompt)?
         return
     }
@@ -422,9 +428,13 @@ priv fn check_step(mut log: Ledger, s: Coding, trace: Option<Trace>) fails { jso
                 fail stop_error("budget", "coding call budget exhausted")
             }
             check_trace(t)?
-            if t.model is .Some(m) && log.entries[0].event is .Code(.Begin { profile, .. }) {
-                let expected = if profile.model.starts_with("openai/") { profile.model[7..] } else { profile.model }
-                check_model(m, expected)?
+            if log.entries[0].event is .Code(.Begin { profile, .. }) {
+                let (provider_id, expected) = replay_model_parts(profile.model)?
+                if t.model is .Some(m) {
+                    check_model(m, expected, provider_id)?
+                } else if provider_id != "openai" && !is_local_provider(provider_id) {
+                    fail invalid("missing response model in trace")
+                }
             }
             check_action(log, action)?
         },
@@ -441,7 +451,7 @@ priv fn check_step(mut log: Ledger, s: Coding, trace: Option<Trace>) fails { jso
         },
         .Stopped { reason, usage, settled } => {
             if usage is .Some(u) && (!(prev is .Call { .. }) || !valid_usage(u)) { fail invalid("invalid stop usage") }
-            if settled == .Some(false) || (settled == .Some(true) && (reason != "refused" || !(prev is .Call { .. }))) {
+            if settled == .Some(false) || (settled == .Some(true) && ((reason != "refused" && reason != "output_limit") || !(prev is .Call { .. }))) {
                 fail invalid("invalid stop settlement")
             }
             let valid = match reason {

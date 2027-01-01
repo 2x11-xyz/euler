@@ -25,7 +25,7 @@ blood lint
 blood test
 blood build -o ./euler
 blood build fixture.main -o target/test-host
-for test in visits durability rpc coding turns inline_finish work stops stream classify delegation context replacements batch acp_agent acp_history low_friction; do
+for test in visits durability rpc coding turns inline_finish work stops stream classify delegation context replacements batch acp_agent acp_history low_friction multi_provider; do
     python3 "tests/$test.py"
 done
 

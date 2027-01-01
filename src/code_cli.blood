@@ -151,7 +151,7 @@ priv fn code_cli(mut c: Control, fd: std.os.Fd, program: str, retry: bool, json_
         }
         if state.stop_reason is .Some(reason) { std.sys.Stdio.eprintln("Stopped: $reason") }
         let before = c.log.entries.len()
-        c.auth_error = auth_error_for(program)
+        c.provider_auth = inspect_provider_auth(program)
         if state.state != "ready" && state.proposal is .Some(action) {
             show_action(action)
             let .Some(token) = state.token else { fail invalid("missing consent token") }
@@ -185,12 +185,13 @@ priv struct CliTask {
     journal: str = "",
     json: bool = false,
     cont: bool = false,
+    explicit_model: bool = false,
 }
 
 priv fn is_subcommand(arg: str) -> bool {
     match arg {
         "rpc" | "verify" | "run" | "status" | "classify" | "resume" | "evaluate" |
-        "login" | "logout" | "models" => true,
+        "login" | "logout" | "models" | "providers" => true,
         _ => false,
     }
 }
@@ -222,7 +223,8 @@ priv fn coding_args(args: Vec<str>) -> Option<CliTask> {
                     if saw_model || i + 1 >= args.len() { return .None }
                     let value = args[i + 1]
                     if value.is_empty() || value.starts_with("-") { return .None }
-                    task.request.model = value.clone()
+                    task.request.model = std.json.encode(value)
+                    task.explicit_model = true
                     saw_model = true
                     i += 2
                     continue
@@ -341,13 +343,16 @@ priv fn coding_prompt(move cli_task: CliTask, program: str, interactive: bool = 
         return resume(path, false, program, prompt, cli_task.json)?
     }
     let task = move cli_task.request
+    if !cli_task.explicit_model {
+        task.model = std.json.encode(resolve_default_model(program))
+    }
     if task.prompt.is_empty() {
         if std.sys.Stdio.is_tty(0) { fail invalid("provide a prompt argument or pipe one on stdin") }
         task.prompt = read_stdin_prompt()?
         if task.prompt.is_empty() { fail invalid("empty prompt on stdin") }
     }
     let key = "euler-${std.sys.Clock.wall().ns}"
-    let c = Control { live_key: .Some(key.clone()), code_root: workspace_id()?, auth_error: auth_error_for(program), project_context: load_project_context() }
+    let c = Control { live_key: .Some(key.clone()), code_root: workspace_id()?, provider_auth: inspect_provider_auth(program), project_context: load_project_context() }
     begin_code(mut c, move task)?
     let path = ""
     let dir = ""
@@ -385,7 +390,7 @@ priv fn coding_prompt(move cli_task: CliTask, program: str, interactive: bool = 
         let next = ask_task("\nFollow-up (Enter to exit)\n> ")?
         if next.is_empty() { return 0 }
         let cursor = c.log.entries.len()
-        c.auth_error = auth_error_for(program)
+        c.provider_auth = inspect_provider_auth(program)
         c.code_root = workspace_id()?
         prompt_code(mut c, cursor, move next)?
         persist(c.log, fd, cursor)?

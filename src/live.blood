@@ -6,7 +6,8 @@ priv struct Spec {
     goal: str, tasks: Vec<str> = [], evidence: str, concurrency: u64 = 1,
     delegate: Option<Delegation> = .None,
     max_attempts: Option<u64> = .None,
-    model: str = RESPONSE_MODEL,
+    @std.Json(raw)
+    model: str = "",
     thinking: str = THINKING,
 }
 
@@ -23,6 +24,7 @@ priv fn check_live_plan(p: Plan, profile: Profile) fails { jsonrpc.RpcError } {
         profile.model.len() + profile.thinking.len() + profile.system.len() > MAX_TEXT {
         fail invalid("invalid provider profile")
     }
+    check_profile_endpoint(profile)?
 }
 
 priv struct Job {
@@ -65,7 +67,7 @@ priv fn persist_settled_research(mut log: Ledger, fd: std.os.Fd, mut jobs: Vec<J
     let saved: u64 = 0
     for i in 0..jobs.len() {
         drain_job_stream(mut jobs[i])
-        if !jobs[i].stream.settled || jobs[i].stream.usage.is_none() || log.entries.len() >= MAX_ENTRIES { continue }
+        if jobs[i].stream.usage.is_none() || log.entries.len() >= MAX_ENTRIES { continue }
         let id = jobs[i].id
         let snap = snapshot(log, id) catch { jsonrpc.RpcError { .. } => continue }
         let agent = snap.agent
@@ -94,13 +96,35 @@ priv fn provider_command(log: Ledger, program: str) -> std.sys.Command needs { s
         cmd.args = ["--live-classifier", c.model.clone(), move url]
         cmd.timeout_ns = 20_000_000_000
     } else {
-        if std.sys.Env.var("HOME") is .Some(home) { env.push("HOME=$home") }
-        let session_state = chat_session_status()
-        if program == SELF && session_state == .Inaccessible {
-            fail stop_error("preflight_error", CHAT_PERMS_ERROR.clone())
+        let profile = if log.entries[0].event is .Code(.Begin { profile: cp, .. }) {
+            cp.clone()
+        } else {
+            let p = plan(log)?
+            let .Some(rp) = p.provider else { fail invalid("missing provider profile") }
+            rp.clone()
         }
-        if program == SELF && session_state == .Absent && api_token("OPENAI_API_KEY") is .Some(key) { env.push("OPENAI_API_KEY=$key") }
-        if log.entries[0].event is .Code(.Begin { key, profile, .. }) {
+        let (provider_id, _) = split_canonical_model(profile.model)?
+        let .Some(info) = provider_info(provider_id) else { fail invalid("unsupported provider") }
+        if info.id == "openai" {
+            if std.sys.Env.var("HOME") is .Some(home) { env.push("HOME=$home") }
+            let session_state = chat_session_status()
+            if program == SELF && session_state == .Inaccessible {
+                fail stop_error("preflight_error", CHAT_PERMS_ERROR.clone())
+            }
+            if program == SELF && session_state == .Absent && api_token("OPENAI_API_KEY") is .Some(key) {
+                env.push("OPENAI_API_KEY=$key")
+            }
+        } else if program == SELF {
+            if !info.base_url_env.is_empty() && std.sys.Env.var(info.base_url_env) is .Some(base) && !base.trim().is_empty() {
+                env.push("${info.base_url_env}=$base")
+            }
+            if !info.api_key_env.is_empty() && api_token(info.api_key_env) is .Some(key) {
+                env.push("${info.api_key_env}=$key")
+            } else if !info.alt_key_env.is_empty() && api_token(info.alt_key_env) is .Some(key) {
+                env.push("${info.alt_key_env}=$key")
+            }
+        }
+        if log.entries[0].event is .Code(.Begin { key, .. }) {
             let session = std.enc.hex_32(std.crypto.sha256("euler:openai:code:session:v1\n$key"))
             env.push("EULER_CODE_SESSION=$session")
             // Forward the exact validated contract, including on resume of an older journal.
@@ -108,7 +132,6 @@ priv fn provider_command(log: Ledger, program: str) -> std.sys.Command needs { s
             cmd.args = worker_args("--live-code", profile)?
         } else {
             let p = plan(log)?
-            let .Some(profile) = p.provider else { fail invalid("missing provider profile") }
             cmd.args = worker_args(if p.delegate.is_some() { "--live-delegate" } else { "--live-responses" }, profile)?
         }
         cmd.timeout_ns = 600_000_000_000
@@ -119,7 +142,9 @@ priv fn provider_command(log: Ledger, program: str) -> std.sys.Command needs { s
 
 priv fn worker_args(mode: str, profile: Profile) -> Vec<str> fails { jsonrpc.RpcError } {
     if selected_model(profile.model, profile.thinking)? != profile.model { fail invalid("invalid provider model") }
-    [mode.clone(), profile.model[7..].clone(), profile.thinking.clone()]
+    let (provider_id, model_id) = split_canonical_model(profile.model)?
+    let arg_model = if provider_id == "openai" { move model_id } else { profile.model.clone() }
+    [mode.clone(), move arg_model, profile.thinking.clone()]
 }
 
 priv fn complete(log: Ledger) -> bool {
@@ -131,7 +156,12 @@ priv fn launch(mut jobs: Vec<Job>, cmd: std.sys.Command, id: u64, move prompt: s
     needs { std.sys.Process, std.sys.Clock } fails { jsonrpc.RpcError } {
     if prompt.len() > MAX_FRAME { fail stop_error("preflight_error", "provider input too large") }
     let stream = Stream {}
-    if cmd.args[0] != "--live-classifier" { stream.expected = cmd.args[1].clone() }
+    if cmd.args[0] != "--live-classifier" {
+        let canonical = selected_model(cmd.args[1], cmd.args[2])?
+        let (provider_id, model_id) = split_canonical_model(canonical)?
+        stream.provider = move provider_id
+        stream.expected = move model_id
+    }
     let pipes = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(cmd, pipes) catch {
         std.sys.IoError { .. } => fail stop_error("preflight_error", "cannot start provider worker"),
@@ -168,7 +198,7 @@ priv fn collect(mut jobs: Vec<Job>, timeout: u64, mut wait: u64, classifier: boo
         if std.sys.Clock.now() - jobs[i].started >= timeout {
             let err = stop_error("timeout", "provider call $id timed out")
             if !classifier { drain_job_stream(mut jobs[i]) }
-            if !classifier && jobs[i].stream.settled && jobs[i].stream.usage.is_some() {
+            if !classifier && jobs[i].stream.usage.is_some() {
                 let job = jobs.remove(i) catch { std.NotFound {} => fail invalid("missing provider job") }
                 let usage = job.stream.usage.clone()
                 std.sys.IoChild.abort(move job.child)
@@ -185,7 +215,7 @@ priv fn collect(mut jobs: Vec<Job>, timeout: u64, mut wait: u64, classifier: boo
             if jobs[i].sent != jobs[i].prompt.len() {
                 let err = stop_error("worker_exit", "provider exited before reading request")
                 if !classifier { drain_job_stream(mut jobs[i]) }
-                if !classifier && jobs[i].stream.settled && jobs[i].stream.usage.is_some() {
+                if !classifier && jobs[i].stream.usage.is_some() {
                     let job = jobs.remove(i) catch { std.NotFound {} => fail invalid("missing provider job") }
                     let usage = job.stream.usage.clone()
                     std.sys.IoChild.abort(move job.child)
@@ -199,18 +229,19 @@ priv fn collect(mut jobs: Vec<Job>, timeout: u64, mut wait: u64, classifier: boo
             let status = std.sys.IoChild.close_exit(move child)?
             if status != (.Code { code: 0 }) {
                 if classifier { fail invalid("classifier HTTPS request failed") }
-                let usage: Option<Usage> = if stream.settled { stream.usage.clone() } else { .None }
+                let usage: Option<Usage> = stream.usage.clone()
                 if status is .Code { code } {
-                    let err = if stream.settled && (code == 41 || code == 42 || code == 43 || code == 47 || code == 48 || code == 50) {
-                        stop_error("worker_exit", "provider call $id failed after response completion")
+                    let err = if (stream.settled || usage.is_some()) && (code == 41 || code == 42 || code == 43 || code == 47 || code == 48 || code == 50 || code == 51) {
+                        stop_error("worker_exit", "provider call $id failed after reporting response state")
                     } else {
                         worker_failure(id, code)
                     }
-                    if !stream.settled && (code == 41 || code == 42 || code == 43 || code == 47 || code == 48 || code == 50) {
+                    if !stream.settled && usage.is_none() && (code == 41 || code == 42 || code == 43 || code == 47 || code == 48 || code == 50 || code == 51) {
                         let reason = match code {
                             41 => "authorization",
                             42 => "usage_limit",
                             48 | 50 => "preflight_error",
+                            51 => "connection",
                             _ => "client_rejected",
                         }
                         return .Rejected { id, reason: reason.clone(), message: err.message }
@@ -230,7 +261,7 @@ priv fn collect(mut jobs: Vec<Job>, timeout: u64, mut wait: u64, classifier: boo
                 fail err
             }
             if !classifier && !pending.is_empty() {
-                let usage: Option<Usage> = if stream.settled { stream.usage.clone() } else { .None }
+                let usage: Option<Usage> = stream.usage.clone()
                 return .Failed { id, err: stop_error("framing_error", "truncated Responses stream"), usage, fatal: false }
             }
             return .Done { id, pending, stream }
@@ -244,7 +275,7 @@ priv fn collect(mut jobs: Vec<Job>, timeout: u64, mut wait: u64, classifier: boo
             jobs[i].stream = move stream
             if move received is .Err(err) {
                 let job = jobs.remove(i) catch { std.NotFound {} => fail invalid("missing provider job") }
-                let usage: Option<Usage> = if job.stream.settled { job.stream.usage.clone() } else { .None }
+                let usage: Option<Usage> = job.stream.usage.clone()
                 std.sys.IoChild.abort(move job.child)
                 return .Failed { id, err, usage, fatal: false }
             }
@@ -269,8 +300,11 @@ priv fn live(path: str, classifier: bool, program: str) -> u8
         let spec = std.json.decode_bytes<Spec>(bytes.view_of()) catch {
             std.json.Bad { .. } => fail invalid("expected goal, evidence and either tasks or delegate; optional concurrency, max_attempts, model, thinking; dollar caps are unsupported"),
         }
-        log = new_live(move key, move spec)?
-        if auth_error_for(program) is .Some(msg) { fail invalid(msg) }
+        let auth = inspect_provider_auth(program)
+        log = new_live(move key, move spec, auth)?
+        if plan(log)?.provider is .Some(profile) {
+            if check_provider_auth(auth, profile.model) is .Some(msg) { fail invalid(msg) }
+        }
     }
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(journal), .ReadWriteCreateNew, 384)?
     defer std.sys.Fs.close_quiet(move fd)
@@ -281,12 +315,14 @@ priv fn live(path: str, classifier: bool, program: str) -> u8
     execute(mut log, fd, program)?
 }
 
-priv fn new_live(move key: str, move spec: Spec) -> Ledger fails { jsonrpc.RpcError } {
+priv fn new_live(move key: str, move spec: Spec, auth: ProviderAuth = ProviderAuth {}) -> Ledger fails { jsonrpc.RpcError } {
     let Spec { goal, tasks, evidence, concurrency, max_attempts, delegate, model, thinking } = move spec
+    let req_model = decode_opt_model(model, auth.default_model)?
     let limit = max_attempts ?? (if delegate.is_some() { 4u64 } else { tasks.len() + 1 + std.num.min(concurrency, tasks.len()) })
     let profile = live_profile(limit, delegate.is_some())
-    profile.model = selected_model(model, thinking)?
+    profile.model = selected_model(req_model, thinking)?
     profile.thinking = move thinking
+    profile.endpoint = endpoint_for_model(auth, profile.model)
     check_inputs(goal, tasks, evidence)?
     let log = Ledger {}
     let _ = append(mut log, .Submit(Plan { key, goal, tasks, concurrency, delegate, provider: .Some(move profile), version: .Some(VERSION.clone()) }))?
@@ -394,12 +430,13 @@ priv fn advance(mut log: Ledger, fd: std.os.Fd, mut jobs: Vec<Job>, cmd: std.sys
                             let agent = snapshot(log, id)?.agent
                             if log.slots[agent].attempt is .Some(attempt) {
                                 let is_refusal = err.data == .Some("\"refused\"")
-                                let reason = if is_refusal { "refused" } else { "invalid_answer" }
+                                let is_output_limit = err.data == .Some("\"output_limit\"")
+                                let reason = if is_refusal { "refused" } else if is_output_limit { "output_limit" } else { "invalid_answer" }
                                 let _ = append(mut log, .Rejected { call_id: id, attempt, reason, usage })?
                                 persist(log, fd, settled)?
                                 let limit = attempt_limit(log)?
                                 let future_needed = if log.remaining >= jobs.len() { log.remaining - jobs.len() + 1 } else { 1u64 }
-                                let can_retry = !is_refusal && plan(log)?.delegate.is_none() && deferred.is_none() &&
+                                let can_retry = !is_refusal && !is_output_limit && plan(log)?.delegate.is_none() && deferred.is_none() &&
                                     log.attempts + future_needed <= limit && has_research_capacity(log, jobs.len())?
                                 if !can_retry && deferred.is_none() { deferred = .Some(move err) }
                             } else {

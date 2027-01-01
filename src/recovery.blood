@@ -38,6 +38,8 @@ priv fn recovery_ready(log: Ledger, retry: bool, grant: str = "--retry-uncertain
     let expected = live_profile(limit, p.delegate.is_some())
     expected.model = selected_model(profile.model, profile.thinking)?
     expected.thinking = profile.thinking.clone()
+    expected.endpoint = profile.endpoint.clone()
+    check_profile_endpoint(profile)?
     if profile != expected { fail invalid("live provider settings changed; cannot resume") }
     if log.entries.len() < 2 { fail invalid("journal is missing the shared evidence; start a new run") }
     let .Share(shared) = log.entries[1].event else { fail invalid("missing shared evidence") }
@@ -63,7 +65,7 @@ priv fn resume(path: str, retry: bool, program: str, follow: str, json_out: bool
     if coding(log) {
         let _ = command_timeout_ns()?
         let jst = std.sys.Fs.stat_fd(fd)?
-        let c = Control { log, code_root: workspace_id()?, auth_error: auth_error_for(program), ask: ask_enabled()?, journal_id: .Some((jst.dev, jst.inode)) }
+        let c = Control { log, code_root: workspace_id()?, provider_auth: inspect_provider_auth(program), ask: ask_enabled()?, journal_id: .Some((jst.dev, jst.inode)) }
         if !follow.is_empty() {
             let cursor = c.log.entries.len()
             prompt_code(mut c, cursor, follow.clone())?
@@ -84,7 +86,11 @@ priv fn resume(path: str, retry: bool, program: str, follow: str, json_out: bool
         persist(log, fd, before)?
         fail invalid("not enough attempts to finish the remaining calls and synthesis; no new work started")
     }
-    if auth_error_for(program) is .Some(msg) { fail invalid(msg) }
+    if plan(log)?.provider is .Some(profile) {
+        let auth = inspect_provider_auth(program)
+        if check_provider_auth(auth, profile.model) is .Some(msg) { fail invalid(msg) }
+        check_pinned_endpoint(auth, profile)?
+    }
     execute(mut log, fd, program)?
 }
 

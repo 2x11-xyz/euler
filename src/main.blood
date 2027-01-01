@@ -162,13 +162,14 @@ priv fn verify(path: str, decisions: bool = false) -> u8 needs { std.sys.Fs, std
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let args = std.os.args()
     if (args.len() == 1 && (args[0] == "login" || args[0] == "logout" || args[0] == "models" || args[0] == "--stream")) ||
+        (args.len() == 2 && args[0] == "models") ||
         (args.len() == 3 && (args[0] == "--live-responses" || args[0] == "--live-delegate" ||
             args[0] == "--live-code" || args[0] == "--live-classifier")) {
         return provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
             std.sys.TlsRoots.Live, http.DnsLookup, http.tls.Live } {
             try {
                 if args[0] == "login" { provide { std.sys.SystemProcess } { login()? } }
-                else if args[0] == "--stream" { stream_text(RESPONSES_URL)? }
+                else if args[0] == "--stream" { stream_text()? }
                 else { network(args)? }
             } catch {
                 jsonrpc.RpcError { message, .. } => { std.sys.Stdio.eprintln(message); 1u8 },
@@ -186,8 +187,11 @@ priv fn cli(program: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs,
         std.sys.Stdio.write_out("Euler v$VERSION\n")?
         return 0
     }
+    if args.len() == 1 && args[0] == "providers" {
+        return list_providers()?
+    }
     if args.is_empty() && !interactive {
-        let welcome = "Euler · research and coding agent\n\nTry the included example offline (no account):\n  ./euler verify examples/visits.jsonl\n\nWork in a trusted project with ChatGPT or OPENAI_API_KEY:\n  ./euler login\n  ./euler \"Explain how this project works\"\n\nAll commands: ./euler --help\n"
+        let welcome = "Euler · research and coding agent\n\nTry the included example offline (no account):\n  ./euler verify examples/visits.jsonl\n\nWork in a trusted project (ChatGPT, API keys, or local llama.cpp/Ollama — run ./euler providers):\n  ./euler login\n  ./euler \"Explain how this project works\"\n\nAll commands: ./euler --help\n"
         if !std.sys.Stdio.is_tty(0) {
             return try {
                 let text = read_stdin_prompt()?
@@ -229,7 +233,7 @@ priv fn cli(program: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs,
     let enabled = args.len() == 3 && args[0] == "rpc" && (args[2] == "--live" || args[2] == "--code")
     let prompt = coding_args(args)
     if !interactive && !decisions && !resume_ok && !valid && !evaluation && !enabled && !prompt.is_some() {
-        let usage = "euler [-p] [-c] [--json] [--model ID] [--thinking LEVEL] [--max-calls N] [--journal PATH] [--] \"Fix the failing test\"\n    Use trusted projects only. Euler edits files and runs unsandboxed commands as you.\n    Pipe a prompt on stdin, or use -c/--continue to follow up on this directory's last session.\n    Set EULER_ASK=1 to review each edit and command; set EULER_EXEC=\"...\" to wrap commands (e.g. bwrap).\n    Auth: ./euler login (ChatGPT) or OPENAI_API_KEY.\n    ID: ChatGPT/OpenAI model with or without openai/ (default: $MODEL)\n    LEVEL: low, medium, high or xhigh (default: $THINKING)\neuler --stream               One JSON request on stdin, text deltas and usage on stdout (OPENAI_API_KEY)\neuler --version               Show the installed version\neuler models                  List ChatGPT models\neuler verify JOURNAL.jsonl    Check the evidence and explain decisions\n    --decisions                Research decisions without provider traces\neuler evaluate JOURNAL.jsonl POLICY.json    Compare actions offline\neuler login | logout          Connect or disconnect ChatGPT\neuler classify SPEC.json      Ask a decision model (uses API quota)\neuler run SPEC.json           Run live workers (uses ChatGPT quota or OPENAI_API_KEY)\neuler status JOURNAL.jsonl    Show progress and remaining attempts\neuler resume JOURNAL.jsonl [--json] [--retry-uncertain | \"Follow-up\"]    Continue or follow up\neuler rpc JOURNAL.jsonl [--live|--code]    Research or coding RPC; offline by default\nTry: ./euler verify examples/visits.jsonl"
+        let usage = "euler [-p] [-c] [--json] [--model ID] [--thinking LEVEL] [--max-calls N] [--journal PATH] [--] \"Fix the failing test\"\n    Use trusted projects only. Euler edits files and runs unsandboxed commands as you.\n    Pipe a prompt on stdin, or use -c/--continue to follow up on this directory's last session.\n    Set EULER_ASK=1 to review each edit and command; set EULER_EXEC=\"...\" to wrap commands (e.g. bwrap).\n    Auth: ./euler login (ChatGPT), OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY, OPENCODE_API_KEY, or local llama.cpp/ollama (run ./euler providers).\n    ID: PROVIDER/MODEL or known slug, or EULER_MODEL (default: $MODEL)\n    LEVEL: none (non-OpenAI), low, medium, high or xhigh (default: $THINKING)\neuler --stream               One JSON request on stdin, text deltas and usage on stdout\neuler --version               Show the installed version\neuler providers               List supported inference providers, protocols, and auth status\neuler models [PROVIDER]       List ChatGPT models (no arg) or a provider's /models catalog\neuler verify JOURNAL.jsonl    Check the evidence and explain decisions\n    --decisions                Research decisions without provider traces\neuler evaluate JOURNAL.jsonl POLICY.json    Compare actions offline\neuler login | logout          Connect or disconnect ChatGPT\neuler classify SPEC.json      Ask a decision model (uses API quota)\neuler run SPEC.json           Run live workers (uses configured provider auth)\neuler status JOURNAL.jsonl    Show progress and remaining attempts\neuler resume JOURNAL.jsonl [--json] [--retry-uncertain | \"Follow-up\"]    Continue or follow up\neuler rpc JOURNAL.jsonl [--live|--code]    Research or coding RPC; offline by default\nTry: ./euler verify examples/visits.jsonl"
         if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
             std.sys.Stdio.write_out("$usage\n")?
             return 0
@@ -241,9 +245,10 @@ priv fn cli(program: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs,
         if interactive {
             let ask = ask_enabled()?
             let _ = command_timeout_ns()?
-            let task = ask_task("Euler · trusted projects only. Euler edits files and runs commands as you, without a sandbox.\nPrompts and file context go to OpenAI using ChatGPT quota or OPENAI_API_KEY.\nEnter a task, or press Enter to exit.\n> ")?
+            let target = resolve_default_model(program)
+            let task = ask_task("Euler · trusted projects only. Euler edits files and runs commands as you, without a sandbox.\nPrompts and file context go to your configured provider ($target).\nEnter a task, or press Enter to exit.\n> ")?
             if task.is_empty() { return 0 }
-            coding_prompt(CliTask { request: CodeRequest { prompt: move task, ask } }, program, true)?
+            coding_prompt(CliTask { request: CodeRequest { prompt: move task, model: std.json.encode(target), ask }, explicit_model: true }, program, true)?
         } else if move prompt is .Some(task) {
             task.request.ask = ask_enabled()?
             let _ = command_timeout_ns()?

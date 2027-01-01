@@ -283,7 +283,7 @@ priv fn record(mut log: Ledger, move event: Event, move trace: Option<Trace>) ->
                 fail invalid("attempt already recorded as failed")
             }
             let valid = match reason {
-                "authorization" | "usage_limit" | "client_rejected" | "preflight_error" | "invalid_answer" | "refused" | "stream_error" => true,
+                "authorization" | "usage_limit" | "client_rejected" | "preflight_error" | "connection" | "invalid_answer" | "refused" | "output_limit" | "stream_error" => true,
                 _ => false,
             }
             if !valid { fail invalid("invalid research rejection") }
@@ -295,7 +295,7 @@ priv fn record(mut log: Ledger, move event: Event, move trace: Option<Trace>) ->
                 // Preserve uncertain retry requirement while recording known billing usage.
                 log.slots[agent].failed_attempt = attempt
             } else {
-                if usage is .Some(u) && ((reason != "invalid_answer" && reason != "refused") || !valid_usage(u)) {
+                if usage is .Some(u) && ((reason != "invalid_answer" && reason != "refused" && reason != "output_limit") || !valid_usage(u)) {
                     fail invalid("invalid research rejection usage")
                 }
                 log.slots[agent].attempt = .None
@@ -312,9 +312,11 @@ priv fn record(mut log: Ledger, move event: Event, move trace: Option<Trace>) ->
             if trace is .Some(t) {
                 check_trace(t)?
                 let .Some(profile) = plan(log)?.provider else { fail invalid("unexpected provider trace") }
+                let (provider_id, expected) = replay_model_parts(profile.model)?
                 if t.model is .Some(m) {
-                    let expected = if profile.model.starts_with("openai/") { profile.model[7..] } else { profile.model }
-                    check_model(m, expected)?
+                    check_model(m, expected, provider_id)?
+                } else if provider_id != "openai" && !is_local_provider(provider_id) {
+                    fail invalid("missing response model in trace")
                 }
                 if t.attempt != log.slots[agent].attempt || t.attempt.is_some() != profile.max_attempts.is_some() {
                     fail invalid("decision must reference the latest attempt for its call")

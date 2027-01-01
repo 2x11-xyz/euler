@@ -47,6 +47,121 @@ priv fn list_models() -> u8
     }
 }
 
+priv fn provider_catalog_models(provider_id: str, api: WireApi, body: str) -> str fails { jsonrpc.RpcError } {
+    try {
+        let docs = std.json.Cursor.new(body)
+        let .Some(doc) = docs.next_doc()? else { fail invalid("empty $provider_id model catalog") }
+        if docs.next_doc()?.is_some() { fail invalid("expected one $provider_id model catalog") }
+        let lines = ""
+        if api == .GoogleGemini {
+            let models = doc.field("models")?
+            while models.next_elem()? is .Some(item) {
+                if item.get_field("supportedGenerationMethods")? is .Some(raw_methods) && !is_null_cursor(raw_methods) {
+                    let methods = raw_methods
+                    let supports_gen = false
+                    while methods.next_elem()? is .Some(m) {
+                        let method = m.as_str()?
+                        if method == "generateContent" || method == "streamGenerateContent" {
+                            supports_gen = true
+                        }
+                    }
+                    if !supports_gen { continue }
+                }
+                let raw_name = item.field("name")?.as_str()?
+                let slug = raw_name.strip_prefix("models/") ?? raw_name
+                let canonical = selected_model("$provider_id/$slug", THINKING, true) catch { jsonrpc.RpcError { .. } => continue }
+                lines.push("$canonical\n")
+            }
+        } else if body.trim().starts_with("[") {
+            let arr = doc
+            let saw_elem = false
+            while arr.next_elem()? is .Some(item) {
+                saw_elem = true
+                let slug = item.field("id")?.as_str()?
+                let canonical = selected_model("$provider_id/$slug", THINKING, true) catch { jsonrpc.RpcError { .. } => continue }
+                lines.push("$canonical\n")
+            }
+            if !saw_elem { fail invalid("no selectable models in $provider_id model catalog") }
+        } else if doc.get_field("data")? is .Some(raw_models) {
+            let models = raw_models
+            while models.next_elem()? is .Some(item) {
+                let slug = item.field("id")?.as_str()?
+                let canonical = selected_model("$provider_id/$slug", THINKING, true) catch { jsonrpc.RpcError { .. } => continue }
+                lines.push("$canonical\n")
+            }
+        } else if provider_id == "openai" && doc.get_field("models")? is .Some(raw_models) {
+            let models = raw_models
+            while models.next_elem()? is .Some(item) {
+                if item.field("visibility")?.as_str()? != "list" { continue }
+                let slug = item.field("slug")?.as_str()?
+                let canonical = selected_model("openai/$slug", THINKING, true) catch { jsonrpc.RpcError { .. } => continue }
+                lines.push("$canonical\n")
+            }
+        } else {
+            fail invalid("malformed $provider_id model catalog")
+        }
+        if lines.is_empty() { fail invalid("no selectable models in $provider_id model catalog") }
+        move lines
+    } catch {
+        std.json.Bad { .. } => fail invalid("malformed $provider_id model catalog"),
+        _ => ?,
+    }
+}
+
+priv fn list_provider_models(provider_id: str) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
+    fails { std.sys.IoError, jsonrpc.RpcError } {
+    let .Some(info) = provider_info(provider_id) else {
+        fail invalid("unsupported provider '$provider_id'; run euler providers")
+    }
+    let (token, alt_auth) = if info.id == "openai" {
+        match chat_session_status() {
+            .Present => (access_token()?, false),
+            .Inaccessible => fail invalid(CHAT_PERMS_ERROR.clone()),
+            .Absent => {
+                let .Some(key) = api_token("OPENAI_API_KEY") else { fail invalid(LOGIN_REQUIRED.clone()) }
+                (move key, false)
+            },
+        }
+    } else {
+        provider_token(info)?
+    }
+    let (url, cfg) = provider_models_url(info)?
+    cfg.max_body_bytes = .Some(4 * MAX_FRAME)
+    try {
+        let req = http.ClientRequest.get(url).with_timeout(.{ total_ms: 15_000 })
+        match info.api {
+            .AnthropicMessages => {
+                req = req.with_header("anthropic-version", "2023-06-01")?
+                if alt_auth { req = req.with_bearer(token)? }
+                else { req = req.with_header("x-api-key", token)? }
+            },
+            .GoogleGemini => {
+                req = req.with_header("x-goog-api-key", token)?
+            },
+            .OpenAiResponses | .OpenAiCompletions => {
+                if !token.is_empty() { req = req.with_bearer(token)? }
+            },
+        }
+        let stream = http.HttpStream.open(req, cfg)?
+        defer http.HttpStream.close(move stream)
+        let status = stream.status()
+        if status != 200 { fail invalid("$provider_id model catalog request failed (HTTP $status)") }
+        let body = stream.read_all_text()?
+        let lines = provider_catalog_models(info.id, info.api, body)?
+        std.sys.Stdio.write_out(lines)?
+        0u8
+    } catch {
+        http.InvalidHeader.EmptyName => fail invalid("invalid $provider_id authorization header"),
+        http.InvalidHeader.EmptyBearerToken => fail invalid("invalid $provider_id authorization header"),
+        http.InvalidHeader.BadNameByte { .. } => fail invalid("invalid $provider_id authorization header"),
+        http.InvalidHeader.BadValueByte { .. } => fail invalid("invalid $provider_id authorization header"),
+        http.ClientError.Request { .. } => fail invalid("cannot connect to $provider_id model catalog"),
+        http.ClientError.Response { .. } => fail invalid("cannot read $provider_id model catalog"),
+        _ => ?,
+    }
+}
+
 test "catalog lists only safe visible bare slugs in server order" {
     let body = "{\"models\":[{\"visibility\":\"list\",\"slug\":\"gpt-6.2-sol\",\"display_name\":\"GPT Sol\"},"
     body.push("{\"visibility\":\"hidden\",\"slug\":\"gpt-hidden\"},")

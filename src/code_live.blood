@@ -314,7 +314,7 @@ priv fn propose(mut c: Control, move stream: Stream, id: u64)
     let (text, trace) = match move extracted {
         .Ok(pair) => move pair,
         .Err(err) => {
-            if settled && err.data != .Some("\"refused\"") {
+            if settled && err.data != .Some("\"refused\"") && err.data != .Some("\"output_limit\"") {
                 record_invalid_action(mut c, err.message, move usage)?
                 return
             }
@@ -352,7 +352,7 @@ priv fn capture_coding_settlement(mut c: Control, mut jobs: Vec<Job>) {
     let last = step(c.log) catch { jsonrpc.RpcError { .. } => return }
     if !(last is .Call { .. }) { return }
     drain_job_stream(mut jobs[0])
-    if jobs[0].stream.settled && jobs[0].stream.usage.is_some() {
+    if jobs[0].stream.usage.is_some() {
         c.settled_usage = jobs[0].stream.usage.clone()
     }
 }
@@ -420,9 +420,9 @@ priv fn code_step(mut c: Control, fd: std.os.Fd, mut jobs: Vec<Job>, cmd: std.sy
                 _ => ?,
             }
         }
-        // Capture settlement on the read sweep, before a trailing frame, EOF,
+        // Capture observed usage on the read sweep, before a trailing frame, EOF,
         // cancellation or nonzero worker exit can discard the call's usage.
-        if !jobs.is_empty() && jobs[0].stream.settled { c.settled_usage = jobs[0].stream.usage.clone() }
+        if !jobs.is_empty() && jobs[0].stream.usage.is_some() { c.settled_usage = jobs[0].stream.usage.clone() }
         match outcome? {
             .Idle => return,
             .Failed { err, usage, .. } => {

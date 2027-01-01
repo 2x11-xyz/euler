@@ -10,6 +10,33 @@ priv struct Profile {
     model: str, thinking: str, system: str,
     @std.Json(omit_empty)
     max_attempts: Option<u64> = .None,
+    @std.Json(omit_empty)
+    endpoint: Option<str> = .None,
+}
+
+priv fn check_profile_endpoint(profile: Profile) fails { jsonrpc.RpcError } {
+    let .Some(ep) = profile.endpoint else { return }
+    check_sensitive(ep)?
+    let (provider_id, _) = replay_model_parts(profile.model)?
+    let .Some(info) = provider_info(provider_id) else { fail invalid("unsupported provider in profile") }
+    if !info.local { fail invalid("endpoint pinning is only valid for local or custom providers") }
+    let (norm, _) = normalize_base_url(ep, false, false)?
+    if norm != ep { fail invalid("invalid pinned provider endpoint") }
+}
+
+priv fn replay_model_parts(model: str) -> (str, str) fails { jsonrpc.RpcError } {
+    if model.contains("/") {
+        let (provider_id, slug) = split_canonical_model(model)?
+        if provider_id == "openai" {
+            valid_openai_slug(slug)?
+        } else {
+            valid_provider_slug(slug, is_local_provider(provider_id))?
+        }
+        return (move provider_id, move slug)
+    }
+    // Only valid legacy OpenAI slugs may omit the provider prefix on replay.
+    valid_openai_slug(model)?
+    ("openai", model.clone())
 }
 
 @derive(std.Json)
@@ -101,7 +128,7 @@ priv fn show_trace(t: Trace) needs { std.sys.Stdio } fails { std.sys.IoError } {
 priv enum Scan { Strict, Source, Action }
 
 priv fn check_sensitive(text: str, mode: Scan = .Strict) fails { jsonrpc.RpcError } {
-    for marker in ["sk-proj-", "sk-ant-", "sk-live-", "github_pat_", "ghp_", "eyJhbGci", "PRIVATE KEY-----", "PuTTY-User-Key-File-", "Bearer ", "bearer "] {
+    for marker in ["sk-proj-", "sk-ant-", "sk-or-v1-", "sk-live-", "AIzaSy", "github_pat_", "ghp_", "eyJhbGci", "PRIVATE KEY-----", "PuTTY-User-Key-File-", "Bearer ", "bearer "] {
         let found = match mode {
             .Strict => text.contains(marker),
             .Source => sensitive_marker(text, marker),
@@ -191,6 +218,8 @@ priv struct ResponseEvent {
     kind: str,
     sequence_number: Option<u64>,
     response: Option<ResponseSnapshot>,
+    @std.Json(raw)
+    usage: str = "",
     output_index: Option<u64>,
     item_id: Option<str>,
     delta: Option<str>,
@@ -202,9 +231,11 @@ priv struct ResponseEvent {
 
 priv struct Stream {
     usage: Option<Usage> = .None,
+    provider: str = "openai",
     expected: str = RESPONSE_MODEL,
     id: str = "",
     model: str = "",
+    created: bool = false,
     sequence: Option<u64> = .None,
     output: Vec<OutputItem> = [],
     output_ids: Set<str> = Set.new<str>(),
@@ -212,6 +243,8 @@ priv struct Stream {
     started: Option<OutputItem> = .None,
     settled: bool = false,
     refused: bool = false,
+    truncated: bool = false,
+    tool_rejected: bool = false,
     bytes: u64 = 0,
 }
 
@@ -252,13 +285,94 @@ priv fn accept_item(mut stream: Stream, move item: OutputItem) fails { jsonrpc.R
     stream.output.push(move item)
 }
 
-priv fn check_model(model: str, expected: str) fails { jsonrpc.RpcError } {
-    if model == expected { return }
-    // A Responses alias can resolve to its dated snapshot, not another variant.
-    let date = model.strip_prefix("$expected-") catch {
-        std.NotFound {} => fail invalid("unexpected response model"),
+priv fn is_ascii_digits(s: str, len: u64) -> bool {
+    if s.len() != len { return false }
+    for c in s.chars() { if c < 48 || c > 57 { return false } }
+    true
+}
+
+priv fn is_ascii_mm_dd(s: str) -> bool {
+    let b: [u8] = s
+    b.len() == 5 && b[2] == '-' &&
+        b[0] >= 48 && b[0] <= 57 && b[1] >= 48 && b[1] <= 57 &&
+        b[3] >= 48 && b[3] <= 57 && b[4] >= 48 && b[4] <= 57
+}
+
+priv fn is_snapshot_suffix(suffix: str) -> bool {
+    if (try std.time.parse_date(suffix)).is_ok() { return true }
+    if is_ascii_digits(suffix, 8) || is_ascii_digits(suffix, 4) || is_ascii_digits(suffix, 3) { return true }
+    if suffix.starts_with("preview-") || suffix.starts_with("exp-") {
+        let rest = if suffix.starts_with("preview-") { suffix[8..] } else { suffix[4..] }
+        if (try std.time.parse_date(rest)).is_ok() || is_ascii_digits(rest, 4) || is_ascii_digits(rest, 8) { return true }
+        if is_ascii_mm_dd(rest) { return true }
     }
-    if (try std.time.parse_date(date)).is_err() { fail invalid("unexpected response model") }
+    if suffix.starts_with("v") && suffix.len() >= 2 && suffix.len() <= 8 {
+        let saw_digit = false
+        for c in suffix[1..].chars() {
+            if c >= 48 && c <= 57 { saw_digit = true }
+            else if c != 46 { return false }
+        }
+        return saw_digit
+    }
+    false
+}
+
+priv fn check_model(model: str, expected: str, provider: str = "openai") fails { jsonrpc.RpcError } {
+    if model.trim().is_empty() || model.len() > 256 { fail invalid("unexpected response model") }
+    check_sensitive(model)?
+    if provider == "openai" {
+        if model == expected { return }
+        // A Responses alias can resolve to its dated snapshot, not another variant.
+        let date = model.strip_prefix("$expected-") catch {
+            std.NotFound {} => fail invalid("unexpected response model"),
+        }
+        if (try std.time.parse_date(date)).is_err() { fail invalid("unexpected response model") }
+        return
+    }
+    if provider == "llama.cpp" || provider == "ollama" || provider == "openai-compatible" {
+        return
+    }
+    if provider == "anthropic" {
+        if model == expected { return }
+        if (try model.strip_prefix("$expected-")) is .Ok(suffix) &&
+            (is_ascii_digits(suffix, 8) || (try std.time.parse_date(suffix)).is_ok()) {
+            return
+        }
+        if expected.ends_with("-latest") && expected.len() > 7 {
+            let stem = expected[..expected.len() - 7]
+            if (try model.strip_prefix("$stem-")) is .Ok(suffix) &&
+                (is_ascii_digits(suffix, 8) || (try std.time.parse_date(suffix)).is_ok()) {
+                return
+            }
+        }
+        fail invalid("unexpected response model")
+    }
+    if provider == "google" {
+        let actual = model.strip_prefix("models/") ?? model
+        if actual == expected { return }
+        let suffix = actual.strip_prefix("$expected-") catch {
+            std.NotFound {} => fail invalid("unexpected response model"),
+        }
+        if is_snapshot_suffix(suffix) { return }
+        fail invalid("unexpected response model")
+    }
+    if provider == "openrouter" {
+        if expected == "openrouter/auto" || expected == "openrouter/free" { return }
+        let base = if (try std.text.split_once(expected, ":")) is .Ok(p) { p.before } else { expected }
+        if model == expected || model == base { return }
+        let suffix = model.strip_prefix("$base-") catch {
+            std.NotFound {} => fail invalid("unexpected response model"),
+        }
+        if is_snapshot_suffix(suffix) { return }
+        fail invalid("unexpected response model")
+    }
+    if model == expected { return }
+    if (try model.strip_prefix("$expected-")) is .Ok(suffix) && is_snapshot_suffix(suffix) { return }
+    if expected.ends_with("-latest") && expected.len() > 7 {
+        let stem = expected[..expected.len() - 7]
+        if (try model.strip_prefix("$stem-")) is .Ok(suffix) && is_snapshot_suffix(suffix) { return }
+    }
+    fail invalid("unexpected response model")
 }
 
 // Check syntax only on decode failure. Well-formed JSON of the wrong shape
@@ -300,8 +414,60 @@ priv fn receive_event(mut stream: Stream, move event: ResponseEvent) fails { jso
         if stream.sequence is .Some(last) && n <= last { fail invalid("out-of-order Responses event") }
         stream.sequence = .Some(n)
     }
-    if event.error != "null" || event.kind == "error" || event.kind == "response.failed" || event.kind == "response.incomplete" {
-        fail stop_error("provider_error", "OpenAI did not complete the response; check ChatGPT access and usage limits")
+    if event.error != "null" || event.kind == "error" || event.kind == "response.failed" {
+        fail stop_error("provider_error", "provider did not complete the response; check account access and usage limits")
+    }
+    if event.kind == "response.incomplete" {
+        let .Some(reply) = move event.response else {
+            fail stop_error("provider_error", "provider did not complete the response; check account access and usage limits")
+        }
+        if reply.error != "null" || reply.status != "incomplete" {
+            fail stop_error("provider_error", "provider did not complete the response; check account access and usage limits")
+        }
+        let local_provider = stream.provider == "llama.cpp" || stream.provider == "ollama" || stream.provider == "openai-compatible"
+        if stream.provider == "openai" && reply.id.trim().is_empty() { fail invalid("invalid or incomplete response") }
+        if !reply.model.trim().is_empty() {
+            if stream.model.is_empty() {
+                check_model(reply.model, stream.expected, stream.provider)?
+                stream.model = move reply.model
+            } else if stream.model != reply.model {
+                fail invalid("unexpected response identity")
+            }
+        } else if !local_provider {
+            fail invalid("unexpected response model")
+        }
+        if !reply.id.trim().is_empty() {
+            if stream.id.is_empty() { stream.id = move reply.id }
+            else if stream.id != reply.id { fail invalid("unexpected response identity") }
+        }
+        if reply.usage is .Some(raw_u) {
+            let u = project_usage(raw_u)
+            if !valid_usage(u) { fail invalid("invalid provider usage") }
+            stream.usage = .Some(move u)
+        }
+        let inc_reason = try {
+            let cur = std.json.Cursor.new(reply.incomplete_details)
+            opt_str(cur, "reason")?
+        } catch { std.json.Bad { .. } => .None }
+        if inc_reason == .Some("max_output_tokens") {
+            stream.truncated = true
+            stream.settled = true
+            return
+        }
+        if inc_reason == .Some("content_filter") {
+            stream.refused = true
+            stream.settled = true
+            return
+        }
+        if inc_reason == .Some("tool_calls") && stream.provider != "openai" {
+            stream.tool_rejected = true
+            stream.settled = true
+            return
+        }
+        if inc_reason == .Some("stream_error") {
+            fail stop_error("stream_error", "provider stream failed after reporting usage")
+        }
+        fail stop_error("provider_error", "provider did not complete the response; check account access and usage limits")
     }
     if event.kind.starts_with("response.refusal.") || (event.part is .Some(part) && part.kind == "refusal") {
         stream.refused = true
@@ -317,8 +483,21 @@ priv fn receive_event(mut stream: Stream, move event: ResponseEvent) fails { jso
         return
     }
     // Never assemble an answer or trace from deltas, annotations, or part echoes.
+    // Synthetic response.metadata usage is only emitted by our translated non-OpenAI wire adapters;
+    // ignore native OpenAI metadata events unconditionally without decoding their usage payload.
+    if event.kind == "response.metadata" {
+        if stream.provider != "openai" && !event.usage.is_empty() && event.usage != "null" {
+            let raw_u = std.json.decode<WireUsage>(event.usage) catch {
+                std.json.Bad { .. } => fail invalid("invalid provider usage"),
+            }
+            let u = project_usage(raw_u)
+            if !valid_usage(u) { fail invalid("invalid provider usage") }
+            stream.usage = .Some(move u)
+        }
+        return
+    }
     match event.kind {
-        "keepalive" | "response.metadata" | "response.output_text.delta" | "response.output_text.done" | "response.output_text.annotation.added" |
+        "keepalive" | "response.output_text.delta" | "response.output_text.done" | "response.output_text.annotation.added" |
         "response.content_part.added" | "response.content_part.done" |
         "response.reasoning_summary_part.added" | "response.reasoning_summary_part.done" |
         "response.reasoning_summary_text.delta" | "response.reasoning_summary_text.done" |
@@ -333,15 +512,32 @@ priv fn receive_event(mut stream: Stream, move event: ResponseEvent) fails { jso
         },
     }
     let .Some(reply) = move event.response else { fail invalid("missing response") }
-    if reply.id.trim().is_empty() || reply.error != "null" || reply.incomplete_details != "null" {
+    let local_provider = stream.provider == "llama.cpp" || stream.provider == "ollama" || stream.provider == "openai-compatible"
+    if (stream.provider == "openai" && reply.id.trim().is_empty()) || reply.error != "null" || reply.incomplete_details != "null" {
         fail invalid("invalid or incomplete response")
     }
-    if stream.id.is_empty() {
-        check_model(reply.model, stream.expected)?
-        stream.id = move reply.id
-        stream.model = move reply.model
-    } else if stream.id != reply.id || stream.model != reply.model || event.kind == "response.created" {
-        fail invalid("unexpected response identity")
+    if event.kind == "response.created" {
+        if stream.created || !stream.id.is_empty() || !stream.model.is_empty() {
+            fail invalid("unexpected response identity")
+        }
+        stream.created = true
+    }
+    if !reply.model.trim().is_empty() {
+        if stream.model.is_empty() {
+            check_model(reply.model, stream.expected, stream.provider)?
+            stream.model = move reply.model
+        } else if stream.model != reply.model {
+            fail invalid("unexpected response identity")
+        }
+    } else if !local_provider {
+        fail invalid("unexpected response model")
+    }
+    if !reply.id.trim().is_empty() {
+        if stream.id.is_empty() {
+            stream.id = move reply.id
+        } else if stream.id != reply.id {
+            fail invalid("unexpected response identity")
+        }
     }
     if event.kind != "response.completed" {
         if !reply.output.is_empty() || (reply.status != "in_progress" && reply.status != "queued") {
@@ -375,6 +571,8 @@ priv fn final_text(move stream: Stream, allow_empty: bool = false) -> (str, Trac
         if stream.refused { fail stop_error("stream_error", "model refused before response completion") }
         fail invalid("stream ended before response.completed")
     }
+    if stream.truncated { fail stop_error("output_limit", "provider truncated output before completion") }
+    if stream.tool_rejected { fail invalid("provider returned tool call; tools are disabled — return one valid JSON action object") }
     if stream.refused { fail stop_error("refused", "model refused the request") }
     for item in stream.output {
         if item is .Message { content, .. } {

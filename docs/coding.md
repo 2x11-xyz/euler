@@ -4,10 +4,10 @@ Give Euler a task in a trusted project. It can read and edit files, run commands
 
 ## Run your first task
 
-[Sign in with ChatGPT](../README.md#getting-started) or set `OPENAI_API_KEY`, then switch to your project directory.
-If you are signed in with `./euler login`, that session takes precedence over `OPENAI_API_KEY` (run `./euler logout` to switch to an API key).
+[Sign in with ChatGPT](../README.md#getting-started), export any supported provider API key (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `OPENCODE_API_KEY`, etc.), or point at a local server (`llama.cpp`, `ollama`, `openai-compatible` — see [Providers](providers.md)), then switch to your project directory.
+For `openai/*`, a `./euler login` session takes precedence over `OPENAI_API_KEY` (run `./euler logout` to switch to an API key).
 Replace `/path/to/euler` with the absolute path to the binary.
-Your prompt, selected file contents and command output go to OpenAI and use your ChatGPT quota or API key.
+Your prompt, selected file contents, and command output go to the selected provider (and for local/custom endpoints, to the endpoint pinned in the journal) under that provider's billing and retention terms.
 
 ```sh
 /path/to/euler "Find the cause of the failing test, fix it, and verify the fix."
@@ -45,17 +45,20 @@ Euler keeps the same model, reasoning effort, and journal, then prints the new a
 
 ## Choose a model
 
-List GPT models visible to your ChatGPT login and override defaults for one run:
+List supported providers or discover models from a provider's catalog, and override defaults with `--model` (or `EULER_MODEL`):
 
 ```sh
+/path/to/euler providers
 /path/to/euler models
-/path/to/euler --model gpt-6.3-astra --thinking low "Explain how this project handles retries"
+/path/to/euler models llama.cpp
+/path/to/euler --model anthropic/claude-sonnet-4-6 --thinking medium "Explain how this project handles retries"
+/path/to/euler --model llama.cpp/qwen3-coder --thinking none "Summarize the test layout"
 ```
 
 | Option | Values | Default | Notes |
 | --- | --- | --- | --- |
-| `--model` | ID from `/path/to/euler models` (optional `openai/` prefix) | `gpt-6.3-astra` | Availability depends on model and account; no fallback |
-| `--thinking` | `low`, `medium`, `high`, `xhigh` | `high` | Reasoning effort, not a token cap; no fallback |
+| `--model` | `PROVIDER/MODEL` or known bare slug (`gpt-*`, `claude-*`, `gemini-*`, `grok-*`, `deepseek-*`, `mistral-*`) | `EULER_MODEL`, else `gpt-6.3-astra` (or first configured provider) | See [Providers](providers.md) for all 16 built-in providers and local servers |
+| `--thinking` | `none` (non-OpenAI), `low`, `medium`, `high`, `xhigh` | `high` | Enforced on OpenAI, Anthropic, Google Gemini 2.5+/3+, and OpenRouter; recorded as advisory on other OpenAI-compatible endpoints |
 
 Either flag can be omitted. Resuming keeps the saved selection; start a new journal to change it. Coding and research RPC `start` requests (and research JSON specs) accept the same `model` and `thinking` fields across every worker, synthesis, and retry. For decision models, use [classify](decisions.md).
 
