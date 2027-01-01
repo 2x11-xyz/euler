@@ -39,6 +39,8 @@ OPENCODE_API_KEY=...  ./euler -m opencode-go/deepseek-v4-pro "Fix the failing te
 
 Known bare slugs auto-infer their provider (`gpt-*` → `openai/`, `claude-*` → `anthropic/`, `gemini-*` → `google/`, `grok-*` → `xai/`, `deepseek-*` → `deepseek/`, `mistral-*`/`codestral-*`/`devstral-*` → `mistral/`). If you omit `-m` / `"model"` and leave `EULER_MODEL` unset, coding CLI, `euler run`, and RPC `start` use OpenAI when ChatGPT or `OPENAI_API_KEY` is configured (or fall back to the first configured hosted provider); `--stream` skips ChatGPT OAuth and uses `OPENAI_API_KEY` or the first configured API-key provider. Explicitly passing `""` / `null` or setting `EULER_MODEL=""` is always rejected without fallback.
 
+For dynamic OpenRouter routing, `openrouter/auto` and `openrouter/free` select the upstream `openrouter/auto` and `openrouter/free` IDs. The journal records the model that answered.
+
 List models directly from any provider's `/models` endpoint:
 
 ```sh

@@ -29,7 +29,8 @@ def _models():
                                 timeout=3, check=True, encoding="ascii")
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return ()
-    return tuple(dict.fromkeys(result.stdout.split()))
+    # Use the same OpenAI IDs as saved sessions and the bare ChatGPT catalog.
+    return tuple(dict.fromkeys(model.removeprefix("openai/") for model in result.stdout.split()))
 
 
 class SessionConfig:

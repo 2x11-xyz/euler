@@ -180,6 +180,11 @@ pub fn split_canonical_model(canonical: str) -> (str, str) fails { Error } {
     if provider_info(pair.before).is_none() || pair.after.is_empty() {
         fail invalid("unsupported provider in model")
     }
+    // OpenRouter's routing models include the vendor in the wire ID. Accept both
+    // the short selection and the fully qualified ID returned by the catalog.
+    if canonical == "openrouter/auto" || canonical == "openrouter/free" {
+        return (move pair.before, canonical.clone())
+    }
     (move pair.before, move pair.after)
 }
 
@@ -249,7 +254,7 @@ pub fn normalize_base_url(raw: str, allow_bare_host: bool, append_v1_if_root: bo
     (move clean, loopback)
 }
 
-priv fn resolve_provider_base_url(info: ProviderInfo) -> (str, http.StreamConfig)
+pub fn resolve_provider_base_url(info: ProviderInfo) -> (str, http.StreamConfig)
     needs { std.sys.Env } fails { Error } {
     if !info.local {
         return (info.base_url.clone(), .{})
@@ -293,6 +298,10 @@ pub fn provider_models_url(info: ProviderInfo) -> (str, http.StreamConfig)
     needs { std.sys.Env } fails { Error } {
     let (base, cfg) = resolve_provider_base_url(info)?
     ("$base/models", cfg)
+}
+
+priv fn check_token(info: ProviderInfo, token: str) fails { Error } {
+    if info.require_key && token.trim().is_empty() { fail invalid("missing ${info.id} API key") }
 }
 
 pub fn provider_token(info: ProviderInfo) -> (str, bool) needs { std.sys.Env } fails { Error } {

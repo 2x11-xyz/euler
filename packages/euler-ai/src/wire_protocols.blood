@@ -545,7 +545,10 @@ priv fn completions_event(mut s: CompletionsState, line: [u8]) needs { Output } 
     try {
         let doc = wire_object(line)?
         if has_provider_error(doc)? {
-            fail stop_error("provider_error", "provider returned a streaming error")
+            if s.text_mode { fail stop_error("provider_error", "provider returned a streaming error") }
+            // Keep parsing terminal counters, but never accept this stream's answer.
+            s.provider_err = .Some("provider returned a streaming error")
+            clear_completions_payload(mut s)
         }
         if opt_str(doc, "id")? is .Some(cid) && !cid.trim().is_empty() {
             if s.id.is_empty() {
@@ -1220,6 +1223,7 @@ priv struct PartialGeminiUsage {
     candidates: Option<u64> = .None,
     thoughts: Option<u64> = .None,
     cached: Option<u64> = .None,
+    total: Option<u64> = .None,
 }
 
 priv struct GeminiState {
@@ -1232,6 +1236,7 @@ priv struct GeminiState {
     created: bool = false,
     content: str = "",
     saw_content: bool = false,
+    saw_thought: bool = false,
     thoughts: str = "",
     reasoning: Vec<Artifact> = [],
     reasoning_bytes: u64 = 0,
@@ -1265,6 +1270,8 @@ priv fn parse_gemini_usage(doc: std.json.Cursor) -> PartialGeminiUsage fails { s
     let prompt = opt_u64(um, "promptTokenCount")?
     let candidates = opt_u64(um, "candidatesTokenCount")?
     let thoughts = opt_u64(um, "thoughtsTokenCount")?
+    let total = opt_u64(um, "totalTokenCount")?
+    if total is .Some(n) && n > 2_000_000_000 { fail invalid("invalid provider usage") }
     let cached = opt_u64(um, "cachedContentTokenCount")?
     if prompt is .Some(v) && v > 1_000_000_000 { fail invalid("invalid provider usage") }
     if candidates is .Some(v) && v > 1_000_000_000 { fail invalid("invalid provider usage") }
@@ -1273,7 +1280,7 @@ priv fn parse_gemini_usage(doc: std.json.Cursor) -> PartialGeminiUsage fails { s
     if prompt is .Some(inp) && cached is .Some(n) && n > inp {
         fail invalid("invalid provider usage")
     }
-    PartialGeminiUsage { prompt, candidates, thoughts, cached }
+    PartialGeminiUsage { prompt, candidates, thoughts, cached, total }
 }
 
 priv fn gemini_event(mut s: GeminiState, line: [u8]) needs { Output } fails { std.sys.IoError, Error } {
@@ -1358,8 +1365,8 @@ priv fn gemini_event(mut s: GeminiState, line: [u8]) needs { Output } fails { st
                             }
                             let is_thought = opt_bool(part, "thought")? ?? false
                             let part_text = opt_str(part, "text")?
-                            if !is_thought && part_text is .Some(t) && !t.is_empty() {
-                                s.saw_content = true
+                            if part_text is .Some(t) && !t.is_empty() {
+                                if is_thought { s.saw_thought = true } else { s.saw_content = true }
                             }
                             if s.rejected_err.is_some() || s.oversize || s.framing_err.is_some() { continue }
                             if move part_text is .Some(txt) && !txt.is_empty() {
@@ -1416,26 +1423,36 @@ priv fn gemini_event(mut s: GeminiState, line: [u8]) needs { Output } fails { st
                 }
             }
         }
-        if s.has_terminal && (chunk_usage.prompt.is_some() || chunk_usage.candidates.is_some() ||
-            chunk_usage.thoughts.is_some() || chunk_usage.cached.is_some()) {
+        if s.has_terminal {
             let prompt = merge_opt_u64(s.terminal_usage.prompt, chunk_usage.prompt)?
             let candidates = merge_opt_u64(s.terminal_usage.candidates, chunk_usage.candidates)?
             let thoughts = merge_opt_u64(s.terminal_usage.thoughts, chunk_usage.thoughts)?
             let cached = merge_opt_u64(s.terminal_usage.cached, chunk_usage.cached)?
-            if prompt is .Some(inp) && cached is .Some(n) && n > inp {
-                fail invalid("invalid provider usage")
-            }
-            s.terminal_usage = PartialGeminiUsage { prompt, candidates, thoughts, cached }
-            // When candidate output was produced, require candidatesTokenCount before projecting
-            // even if payload was cleared by oversize or tool rejection.
-            let has_out = if s.saw_content { candidates.is_some() } else { candidates.is_some() || thoughts.is_some() }
-            if prompt is .Some(inp) && has_out {
-                let details: Option<InputDetails> = if cached is .Some(n) {
-                    .Some(InputDetails { cached_tokens: .Some(n) })
-                } else { .None }
-                let u = Usage { input_tokens: inp, output_tokens: (candidates ?? 0) + (thoughts ?? 0), input_tokens_details: details }
-                update_terminal_usage(mut s.usage, u, s.text_mode)?
-            }
+            let total = merge_opt_u64(s.terminal_usage.total, chunk_usage.total)?
+            s.terminal_usage = PartialGeminiUsage { prompt, candidates, thoughts, cached, total }
+            let .Some(inp) = prompt else { return }
+            if cached is .Some(n) && n > inp { fail invalid("invalid provider usage") }
+            // Usage may be split across the finish chunk and trailing metadata. Never
+            // count visible tokens as all output while a thought count is outstanding.
+            if s.saw_content && candidates.is_none() { return }
+            if candidates.is_none() && thoughts.is_none() { return }
+            let output = (candidates ?? 0) + (thoughts ?? 0)
+            if total is .Some(all) {
+                if all < inp + output || all - inp > 1_000_000_000 { fail invalid("invalid provider usage") }
+                if all > inp + output {
+                    if thoughts.is_some() && candidates.is_some() { fail invalid("conflicting provider usage") }
+                    // Reconcile omitted thought counts only when the provider supplies
+                    // a total and a candidate count. Tool results aren't accepted here.
+                    if candidates.is_none() { return }
+                    output = all - inp
+                }
+            } else if s.saw_thought && thoughts.is_none() { return }
+            let details: Option<InputDetails> = if cached is .Some(n) {
+                .Some(InputDetails { cached_tokens: .Some(n) })
+            } else { .None }
+            let u = Usage { input_tokens: inp, output_tokens: output, input_tokens_details: details }
+            if !valid_usage(u) { fail invalid("invalid provider usage") }
+            update_terminal_usage(mut s.usage, u, s.text_mode)?
         }
     } catch {
         std.json.Bad { .. } => fail stop_error("parse_error", "malformed Gemini event"),

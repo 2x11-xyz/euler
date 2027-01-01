@@ -108,8 +108,9 @@ pub fn check_sensitive(text: str, mode: Scan = .Strict) fails { Error } {
     }
 }
 
-priv fn response_prefix(instructions: str, model: str, thinking: str) -> str {
+priv fn response_prefix(instructions: str, model: str, thinking: str, max_output_tokens: Option<u64> = .None) -> str {
     let body = "{\"model\":${std.json.encode(model)},\"store\":false,\"stream\":true,"
+    if max_output_tokens is .Some(cap) { body.push("\"max_output_tokens\":$cap,") }
     body.push("\"reasoning\":{\"effort\":${std.json.encode(thinking)},\"summary\":\"auto\"},\"include\":[\"reasoning.encrypted_content\"],")
     body.push("\"instructions\":${std.json.encode(instructions)},\"input\":[")
     body
@@ -119,20 +120,20 @@ priv fn response_user(content: str) -> str {
     "{\"role\":\"user\",\"content\":${std.json.encode(content)}}"
 }
 
-pub fn response_body(prompt: str, instructions: str, model: str = RESPONSE_MODEL, thinking: str = THINKING) -> str {
-    let body = response_prefix(instructions, model, thinking)
+pub fn response_body(prompt: str, instructions: str, model: str = RESPONSE_MODEL, thinking: str = THINKING, max_output_tokens: Option<u64> = .None) -> str {
+    let body = response_prefix(instructions, model, thinking, max_output_tokens)
     body.push(response_user(prompt))
     body.push("]}")
     body
 }
 
-pub fn coding_response_body(prompt: str, instructions: str, model: str, thinking: str) -> str fails { std.json.Bad } {
+pub fn coding_response_body(prompt: str, instructions: str, model: str, thinking: str, max_output_tokens: Option<u64> = .None) -> str fails { std.json.Bad } {
     let doc = std.json.Cursor.new(prompt)
     let task = std.text.from_utf8_lossy(doc.field("prompt")?.raw()?)
     let context = doc.get_field("context")?
     let history = doc.field("history")?
     let turns_left = doc.field("turns_left")?.as_u64()?
-    let body = response_prefix(instructions, model, thinking)
+    let body = response_prefix(instructions, model, thinking, max_output_tokens)
     // Preserve every prior user-message ending as the coding history grows.
     if context is .Some(ctx) {
         let raw_ctx = std.text.from_utf8_lossy(ctx.raw()?)
@@ -295,9 +296,7 @@ pub fn check_model(model: str, expected: str, provider: str = "openai") fails { 
         if (try std.time.parse_date(date)).is_err() { fail invalid("unexpected response model") }
         return
     }
-    if provider == "llama.cpp" || provider == "ollama" || provider == "openai-compatible" {
-        return
-    }
+    if is_local_provider(provider) { return }
     if provider == "anthropic" {
         if model == expected { return }
         if (try model.strip_prefix("$expected-")) is .Ok(suffix) &&

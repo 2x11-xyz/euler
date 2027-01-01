@@ -26,6 +26,7 @@ pub fn generate(move request: TextRequest, move token: str, alt_auth: bool = fal
     let canonical = selected_model(request.model, request.thinking, true)?
     let (provider_id, model_id) = split_canonical_model(canonical)?
     let .Some(info) = provider_info(provider_id) else { fail invalid("unsupported provider") }
+    check_token(info, token)?
     if request.input.trim().is_empty() { fail invalid("missing text input") }
     if request.max_output_tokens < 16 || request.max_output_tokens > 16384 {
         fail invalid("max_output_tokens must be between 16 and 16384")

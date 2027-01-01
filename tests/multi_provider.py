@@ -1623,7 +1623,7 @@ def test_oversized_refusals(code_sys):
                 dict(responseId='g_ovref', modelVersion='gemini-2.5-flash',
                      candidates=[dict(content=dict(role='model', parts=[dict(text=big, thought=True)]),
                                       finishReason='SAFETY')],
-                     usageMetadata=dict(promptTokenCount=12, candidatesTokenCount=30)),
+                     usageMetadata=dict(promptTokenCount=12, candidatesTokenCount=0, thoughtsTokenCount=30)),
             )
         m = req['body']['model']
         # Completions oversized reasoning (600 KiB) + finish_reason: "content_filter" -> content_filter
@@ -2031,6 +2031,31 @@ def test_conflicting_partial_usage(code_sys):
         assert branches == dict(g_pc1=2, g_pc2=2, m_pc1=2, m_pc2=2), branches
 
 
+def test_gemini_thought_totals(code_sys):
+    def handler(req, _n):
+        header = dict(responseId='thought-total', modelVersion='gemini-2.5-flash')
+        answer = dict(content=dict(role='model', parts=[dict(text='reason', thought=True), dict(text='ok')]),
+                      finishReason='STOP')
+        return 200, 'text/event-stream', sse(dict(**header, candidates=[answer], usageMetadata=counts),
+                                             *(dict(**header, usageMetadata=item) for item in tail))
+
+    model = 'google/gemini-2.5-flash'
+    base = dict(promptTokenCount=20, candidatesTokenCount=6)
+    with LocalServer(handler) as srv:
+        for counts, tail in [(dict(**base, totalTokenCount=33), []),
+                             (base, [dict(totalTokenCount=33), dict(thoughtsTokenCount=7)])]:
+            result = _worker(srv, code_sys, model, GEMINI)
+            assert _metadata(result) == [_usage(20, 13)]
+            assert _last(result)['response']['usage'] == _usage(20, 13)
+            assert _last(_stream(srv, GEMINI, model=model, check=True))['usage'] == _usage(20, 13)
+        counts, tail = base, []
+        assert 'usage' not in _last(_worker(srv, code_sys, model, GEMINI))['response']
+        _assert_stream_rejected(_stream(srv, GEMINI, model=model))
+        counts = dict(**base, totalTokenCount=25)
+        _worker(srv, code_sys, model, GEMINI, expected=44)
+        _assert_stream_rejected(_stream(srv, GEMINI, model=model))
+
+
 def test_gemini_complementary_usage(code_sys):
     branches = {}
 
@@ -2432,6 +2457,12 @@ def test_choice_messages_and_errors(root, work, home, code_sys):
                      usage=dict(prompt_tokens=21, completion_tokens=9)),
                 '[DONE]',
             )
+        if m == 'choice-err-envelope':
+            return 200, 'text/event-stream', sse(
+                dict(id='env-1', model=m, error=dict(message='upstream failed'),
+                     choices=[dict(index=0, delta=dict(content=txt), finish_reason='error')],
+                     usage=dict(prompt_tokens=21, completion_tokens=9)), '[DONE]',
+            )
         if m == 'choice-err-fr-trail':
             return 200, 'text/event-stream', sse(
                 dict(id='ceft-1', model=m, choices=[dict(index=0, delta=dict(role='assistant', content=txt), finish_reason=None)]),
@@ -2448,6 +2479,7 @@ def test_choice_messages_and_errors(root, work, home, code_sys):
             ('choice-err-pre', 49, _usage(21, 9)),
             ('choice-err-post', 49, _usage(21, 9)),
             ('choice-err-fr-same', 49, _usage(21, 9)),
+            ('choice-err-envelope', 49, _usage(21, 9)),
             ('choice-err-fr-trail', 49, _usage(21, 9)),
         ]:
             model = f'llama.cpp/{name}'
@@ -2785,6 +2817,7 @@ if __name__ == '__main__':
         test_dual_usage_fields(code_sys)
         test_usage_across_completions_chunks(code_sys)
         test_conflicting_partial_usage(code_sys)
+        test_gemini_thought_totals(code_sys)
         test_gemini_complementary_usage(code_sys)
         test_anthropic_cache_and_counter_limits(code_sys)
         test_anthropic_initial_content(code_sys)

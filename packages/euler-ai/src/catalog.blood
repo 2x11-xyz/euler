@@ -5,6 +5,7 @@ namespace euler_ai
 pub fn catalog(info: ProviderInfo, token: str, alt_auth: bool = false) -> str
     needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
     fails { Error } {
+    check_token(info, token)?
     let (base, cfg) = provider_models_url(info)?
     let url = base.clone()
     let lines = ""
@@ -36,6 +37,7 @@ priv fn catalog_next(base: str, api: WireApi, body: str) -> Option<str> fails { 
             if !(opt_bool(doc, "has_more")? ?? false) { return .None }
             doc.field("last_id")?.as_str()?
         }
+        if google && token.is_empty() { return .None }
         if token.is_empty() || token.len() > 4096 { fail invalid("invalid catalog cursor") }
         let next = ""
         std.url.push_with_query(mut next, base, if google { "pageToken" } else { "after_id" }, token)
@@ -86,6 +88,7 @@ test "catalog pagination keeps credentials on the configured origin and rejects 
     assert catalog_next(base, .AnthropicMessages, "{\"has_more\":true,\"last_id\":\"m1\"}")? == .Some("$base?after_id=m1")
     assert (try catalog_next(base, .AnthropicMessages, "{\"has_more\":true}")).is_err()
     assert catalog_next(base, .GoogleGemini, "{\"models\":[]}")?.is_none()
+    assert catalog_next(base, .GoogleGemini, "{\"nextPageToken\":\"\"}")?.is_none()
 }
 
 priv fn provider_catalog_models(provider_id: str, api: WireApi, body: str) -> str fails { Error } {

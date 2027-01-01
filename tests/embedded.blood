@@ -15,7 +15,10 @@ test "a host can restore a manual session and dispatch without a journal file" {
     assert std.json.Cursor.new(reply.view_of()).field("result")?.as_u64()? == 1
     let restored = euler_core.Session.new()
     let line = run.entry(1)?
-    restored.replay(line)?
+    let padded = line.clone()
+    padded.push(std.text.repeat(" ", euler_ai.MAX_FRAME - line.len()))
+    assert (try restored.replay("$padded ")).is_err()
+    restored.replay(padded)?
     assert (try restored.replay(line)).is_err()
     let .Some(work) = restored.request("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"dispatch\",\"params\":{\"evidence\":\"sales\"}}") else { assert false; return }
     let calls = std.json.Cursor.new(work.view_of()).field("result")?.field("pending")?

@@ -204,9 +204,9 @@ pub fn transmit_provider(spec: TransmitSpec, move config: http.StreamConfig = .{
 pub fn build_worker_body(info: ProviderInfo, req: WirePrompt) -> str fails { std.json.Bad, Error } {
     match info.api {
         .OpenAiResponses => if req.coding {
-            coding_response_body(req.prompt, req.instructions, req.model_id, req.thinking)?
+            coding_response_body(req.prompt, req.instructions, req.model_id, req.thinking, req.max_output_tokens)?
         } else {
-            response_body(req.prompt, req.instructions, req.model_id, req.thinking)
+            response_body(req.prompt, req.instructions, req.model_id, req.thinking, req.max_output_tokens)
         },
         .OpenAiCompletions => completions_request_body(info, req)?,
         .AnthropicMessages => anthropic_request_body(req)?,

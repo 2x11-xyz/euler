@@ -3,7 +3,7 @@ namespace euler_core
 // Only authentication and single-purpose invocations get network access.
 // A worker is this same executable, not a shell command or an agent runtime.
 pub const SELF: str = "/proc/self/exe"
-priv const RESPONSES_URL: str = "https://api.openai.com/v1/responses"
+
 priv const LOGIN_REQUIRED: str = "Sign in with ChatGPT (run euler login), set OPENAI_API_KEY, or configure another provider (run euler providers)"
 
 priv fn has_auth() -> bool needs { std.sys.Env, std.sys.Fs } {

@@ -31,7 +31,7 @@ def install_catalog(root):
     binary.write_text(f'''#!{sys.executable}
 import os, sys
 if sys.argv[1:] == ['models', 'openai']:
-    print('gpt-6.2-sol')
+    print('openai/gpt-6.2-sol')
 else:
     os.execv({str(FIXTURE)!r}, sys.argv)
 ''')

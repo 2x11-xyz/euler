@@ -7,6 +7,7 @@ priv const VERSION: str = "0.1.0-alpha.3"
 priv const MAX_FRAME: u64 = euler_ai.MAX_FRAME
 
 priv fn replay(mut log: Ledger, line: [u8]) fails { jsonrpc.RpcError } {
+    if line.len() > MAX_FRAME { fail invalid("oversized line") }
     let next = log.entries.len() + 1
     let entry = std.json.decode_bytes<Entry>(line) catch {
         std.json.Bad { .. } => fail invalid("malformed journal entry $next"),

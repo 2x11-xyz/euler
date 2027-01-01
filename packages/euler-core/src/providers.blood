@@ -22,6 +22,14 @@ priv fn has_key_name(keys: Vec<str>, name: str) -> bool {
     false
 }
 
+priv fn local_endpoint(id: str) -> (Option<str>, Option<str>) needs { std.sys.Env } {
+    let .Some(info) = euler_ai.provider_info(id) else { return (.None, .Some("unsupported provider")) }
+    let (base, _) = euler_ai.resolve_provider_base_url(info) catch {
+        euler_ai.Error { message, .. } => return (.None, .Some(move message)),
+    }
+    (.Some(move base), .None)
+}
+
 priv fn inspect_provider_auth(program: str) -> ProviderAuth needs { std.sys.Env, std.sys.Fs } {
     let default_model = resolve_default_model(program)
     if program != SELF { return ProviderAuth { default_model } }
@@ -29,39 +37,9 @@ priv fn inspect_provider_auth(program: str) -> ProviderAuth needs { std.sys.Env,
     for name in euler_ai.PROVIDER_KEY_ENVS {
         if euler_ai.api_token(name).is_some() { keys.push(name.clone()) }
     }
-    let custom_base_err: Option<str> = .None
-    let custom_base_url: Option<str> = .None
-    match std.sys.Env.var("EULER_BASE_URL") {
-        .Some(v) => {
-            if v.trim().is_empty() { custom_base_err = .Some("provider openai-compatible requires EULER_BASE_URL") }
-            else {
-                let checked: Result<(str, bool), euler_ai.Error> = try euler_ai.normalize_base_url(v, false, false)
-                match move checked {
-                    .Ok((u, _)) => custom_base_url = .Some(move u),
-                    .Err(e) => custom_base_err = .Some(move e.message),
-                }
-            }
-        },
-        .None => custom_base_err = .Some("provider openai-compatible requires EULER_BASE_URL"),
-    }
-    let llama_base_err: Option<str> = .None
-    let llama_base_url: Option<str> = .Some("http://127.0.0.1:8080/v1")
-    if std.sys.Env.var("LLAMA_BASE_URL") is .Some(v) && !v.trim().is_empty() {
-        let checked: Result<(str, bool), euler_ai.Error> = try euler_ai.normalize_base_url(v, false, true)
-        match move checked {
-            .Ok((u, _)) => llama_base_url = .Some(move u),
-            .Err(e) => { llama_base_url = .None; llama_base_err = .Some(move e.message) },
-        }
-    }
-    let ollama_base_err: Option<str> = .None
-    let ollama_base_url: Option<str> = .Some("http://127.0.0.1:11434/v1")
-    if std.sys.Env.var("OLLAMA_HOST") is .Some(v) && !v.trim().is_empty() {
-        let checked: Result<(str, bool), euler_ai.Error> = try euler_ai.normalize_base_url(v, true, true)
-        match move checked {
-            .Ok((u, _)) => ollama_base_url = .Some(move u),
-            .Err(e) => { ollama_base_url = .None; ollama_base_err = .Some(move e.message) },
-        }
-    }
+    let (custom_base_url, custom_base_err) = local_endpoint("openai-compatible")
+    let (llama_base_url, llama_base_err) = local_endpoint("llama.cpp")
+    let (ollama_base_url, ollama_base_err) = local_endpoint("ollama")
     ProviderAuth {
         live: true,
         chat_status: chat_session_status(),

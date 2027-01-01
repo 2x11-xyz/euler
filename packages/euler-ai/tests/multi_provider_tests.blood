@@ -1,5 +1,18 @@
 namespace euler_ai
 
+test "explicit Responses limits apply to both plain and history prompts" {
+    let .Some(info) = provider_info("openai") else { assert false; return }
+    for coding in [false, true] {
+        let req = WirePrompt {
+            prompt: "{\"prompt\":\"read\",\"history\":[],\"turns_left\":1}",
+            instructions: "test", model_id: RESPONSE_MODEL, thinking: "low", coding,
+            max_output_tokens: .Some(64),
+        }
+        let body = build_worker_body(info, req)?
+        assert std.json.Cursor.new(body).field("max_output_tokens")?.as_u64()? == 64
+    }
+}
+
 test "provider registry exposes all 16 built-in providers and wire protocols" {
     for pid in PROVIDER_IDS {
         let .Some(info) = provider_info(pid) else { assert false; continue }
@@ -93,8 +106,16 @@ test "model verification enforces provider-specific snapshot rules and rejects s
 
     check_model("deepseek/deepseek-r1", "deepseek/deepseek-r1:free", "openrouter")?
     check_model("deepseek/deepseek-r1-0528", "deepseek/deepseek-r1:free", "openrouter")?
-    check_model("anthropic/claude-sonnet-4", "openrouter/auto", "openrouter")?
-    check_model("google/gemma-3-27b-it", "openrouter/free", "openrouter")?
+    for alias in ["auto", "free"] {
+        for selection in ["openrouter/$alias", "openrouter/openrouter/$alias"] {
+            let canonical = selected_model(selection, "low")?
+            let (provider, model) = split_canonical_model(canonical)?
+            assert model == "openrouter/$alias"
+            check_model("anthropic/claude-sonnet-4", model, provider)?
+            let (saved_provider, saved_model) = replay_model_parts(canonical)?
+            check_model("google/gemma-3-27b-it", saved_model, saved_provider)?
+        }
+    }
     assert (try check_model("openai/gpt-5", "deepseek/deepseek-r1:free", "openrouter")).is_err()
     assert (try check_model("deepseek/deepseek-r1-distill", "deepseek/deepseek-r1:free", "openrouter")).is_err()
 

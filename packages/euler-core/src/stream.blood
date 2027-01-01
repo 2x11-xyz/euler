@@ -20,16 +20,7 @@ pub fn stream_text(override_origin: str = "", move override_cfg: Option<http.Str
         _ => ?,
     }
     let request = std.json.decode_bytes<StreamInput>(data.view_of()) catch {
-        std.json.Bad { .. } => {
-            let has_any_key = false
-            for name in euler_ai.PROVIDER_KEY_ENVS {
-                if euler_ai.api_token(name).is_some() { has_any_key = true }
-            }
-            if !has_any_key {
-                fail invalid("--stream requires OPENAI_API_KEY (or specify a configured provider model)")
-            }
-            fail invalid("expected one JSON text request on stdin")
-        },
+        std.json.Bad { .. } => fail invalid("expected one JSON text request on stdin"),
     }
     let requested_model = from_ai(try euler_ai.decode_opt_model(request.model, resolve_default_model(SELF, false)))?
     let canonical = from_ai(try euler_ai.selected_model(requested_model, request.thinking, true))?
