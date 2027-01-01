@@ -1,0 +1,305 @@
+namespace euler_ai
+
+test "provider registry exposes all 16 built-in providers and wire protocols" {
+    for pid in PROVIDER_IDS {
+        let .Some(info) = provider_info(pid) else { assert false; continue }
+        assert info.id == pid
+    }
+    assert provider_info("unknown").is_none()
+    let .Some(oa) = provider_info("openai") else { assert false; return }
+    let .Some(an) = provider_info("anthropic") else { assert false; return }
+    let .Some(gg) = provider_info("google") else { assert false; return }
+    let .Some(mi) = provider_info("mistral") else { assert false; return }
+    let .Some(or) = provider_info("openrouter") else { assert false; return }
+    let .Some(og) = provider_info("opencode-go") else { assert false; return }
+    let .Some(ll) = provider_info("llama.cpp") else { assert false; return }
+    let .Some(ol) = provider_info("ollama") else { assert false; return }
+    assert oa.api == .OpenAiResponses
+    assert an.api == .AnthropicMessages
+    assert gg.api == .GoogleGemini
+    assert mi.api == .OpenAiCompletions && !mi.stream_options
+    assert or.api == .OpenAiCompletions && or.stream_options && or.supports_reasoning_effort
+    assert og.api == .OpenAiCompletions && og.base_url == "https://opencode.ai/zen/go/v1"
+    assert ll.local && !ll.require_key && ll.base_url == "http://127.0.0.1:8080/v1"
+    assert ol.local && !ol.require_key && ol.base_url == "http://127.0.0.1:11434/v1"
+}
+
+test "base URL normalization allows loopback http and remote https while rejecting unsafe URLs" {
+    let (u1, l1) = normalize_base_url("http://127.0.0.1:8080", false, true)?
+    assert u1 == "http://127.0.0.1:8080/v1" && l1
+    let (u2, l2) = normalize_base_url("http://localhost:9931/v1/", false, true)?
+    assert u2 == "http://127.0.0.1:9931/v1" && l2
+    let (u2b, l2b) = normalize_base_url("http://localhost", false, true)?
+    assert u2b == "http://127.0.0.1/v1" && l2b
+    let (u2c, l2c) = normalize_base_url("https://localhost:8443/v1", false, false)?
+    assert u2c == "https://localhost:8443/v1" && l2c
+    let (u3, l3) = normalize_base_url("127.0.0.1:11434", true, true)?
+    assert u3 == "http://127.0.0.1:11434/v1" && l3
+    let (u5, l5) = normalize_base_url("https://proxy.example.com/openai/v1/", false, false)?
+    assert u5 == "https://proxy.example.com/openai/v1" && !l5
+    let (v6, local) = normalize_base_url("http://[::1]:8080/", false, true)?
+    assert v6 == "http://[::1]:8080/v1" && local
+    let (remote, loopback) = normalize_base_url("https://[2001:db8::1]/v1", false, false)?
+    assert remote == "https://[2001:db8::1]/v1" && !loopback
+
+    for bad in [
+        "",
+        "ftp://127.0.0.1:8080",
+        "http://[::1]:0",
+        "http://[::1].example.com",
+        "http://[::ffff:127.0.0.1]:8080",
+        "http://[2001:db8::1]/v1",
+        "http://example.com/v1",
+        "http://192.168.1.10:8080/v1",
+        "http://127.0.0.1.evil.com/v1",
+        "http://user:pass@127.0.0.1:8080/v1",
+        "https://proxy.example.com/v1?key=1",
+        "https://proxy.example.com/v1#frag",
+        "https://proxy.example.com/../secret",
+        "http://127.0.0.1:99999",
+        "http://localhost:0",
+        "https://example.com:0/v1",
+        "https://example.com:99999/v1",
+        "https://example.com:abc/v1",
+        "https://:443/v1",
+    ] {
+        assert (try normalize_base_url(bad, false, false)).is_err()
+    }
+}
+
+test "model verification enforces provider-specific snapshot rules and rejects sibling variants" {
+    check_model("gpt-6.3-astra", "gpt-6.3-astra", "openai")?
+    check_model("gpt-6.3-astra-2026-04-01", "gpt-6.3-astra", "openai")?
+    assert (try check_model("gpt-6.3-astra-20260401", "gpt-6.3-astra", "openai")).is_err()
+    assert (try check_model("gpt-6.3-astra-mini", "gpt-6.3-astra", "openai")).is_err()
+
+    check_model("claude-sonnet-4-6", "claude-sonnet-4-6", "anthropic")?
+    check_model("claude-sonnet-4-6-20260217", "claude-sonnet-4-6", "anthropic")?
+    check_model("claude-3-7-sonnet-20250219", "claude-3-7-sonnet-latest", "anthropic")?
+    check_model("claude-3-7-sonnet-2025-02-19", "claude-3-7-sonnet-latest", "anthropic")?
+    assert (try check_model("claude-haiku-4-5", "claude-sonnet-4-6", "anthropic")).is_err()
+    assert (try check_model("claude-sonnet-4-6-mini", "claude-sonnet-4-6", "anthropic")).is_err()
+    assert (try check_model("claude-3-7-sonnet-mini", "claude-3-7-sonnet-latest", "anthropic")).is_err()
+    assert (try check_model("claude-haiku-4-5-20251001", "claude-3-7-sonnet-latest", "anthropic")).is_err()
+
+    check_model("gemini-2.5-pro", "gemini-2.5-pro", "google")?
+    check_model("models/gemini-2.5-pro-001", "gemini-2.5-pro", "google")?
+    check_model("gemini-2.5-pro-preview-05-06", "gemini-2.5-pro", "google")?
+    assert (try check_model("gemini-2.5-flash", "gemini-2.5-pro", "google")).is_err()
+    assert (try check_model("gemini-2.5-flash-lite", "gemini-2.5-flash", "google")).is_err()
+    // Multi-byte UTF-8 5-byte suffixes must reject cleanly without slicing inside a codepoint.
+    assert (try check_model("gemini-2.5-pro-preview-€ab", "gemini-2.5-pro", "google")).is_err()
+    assert (try check_model("gemini-2.5-pro-preview-aébc", "gemini-2.5-pro", "google")).is_err()
+
+    check_model("deepseek/deepseek-r1", "deepseek/deepseek-r1:free", "openrouter")?
+    check_model("deepseek/deepseek-r1-0528", "deepseek/deepseek-r1:free", "openrouter")?
+    check_model("anthropic/claude-sonnet-4", "openrouter/auto", "openrouter")?
+    check_model("google/gemma-3-27b-it", "openrouter/free", "openrouter")?
+    assert (try check_model("openai/gpt-5", "deepseek/deepseek-r1:free", "openrouter")).is_err()
+    assert (try check_model("deepseek/deepseek-r1-distill", "deepseek/deepseek-r1:free", "openrouter")).is_err()
+
+    check_model("devstral-medium-2505", "devstral-medium-latest", "mistral")?
+    assert (try check_model("grok-3-mini", "grok-3", "xai")).is_err()
+    assert (try check_model("llama-3.3-70b-specdec", "llama-3.3-70b", "groq")).is_err()
+    check_model("qwen3-coder-q4_k_m.gguf", "qwen3-coder", "llama.cpp")?
+    check_model("qwen2.5-coder:latest", "qwen2.5-coder", "ollama")?
+    let pfx = "proj-"
+    assert (try check_model("sk-${pfx}leak", "qwen3-coder", "llama.cpp")).is_err()
+
+    // Legacy unprefixed profile.model replays cleanly ONLY for valid historical OpenAI slugs.
+    let (lp, lm) = replay_model_parts("gpt-6.3-astra")?
+    assert lp == "openai" && lm == "gpt-6.3-astra"
+    assert (try replay_model_parts("claude-sonnet-4-6")).is_err()
+    assert (try replay_model_parts("gemini-2.5-pro")).is_err()
+    assert (try replay_model_parts("openai/claude-sonnet-4-6")).is_err()
+    assert (try replay_model_parts("openai/gemini-2.5-pro")).is_err()
+}
+
+test "wire request builders format OpenAI-completions, Anthropic, and Gemini payloads cleanly" {
+    let coding_in = "{\"prompt\":\"Fix bug\",\"context\":\"Use pytest\",\"history\":[{\"action\":\"read\",\"output\":\"ok\"}],\"turns_left\":5}"
+    let .Some(groq) = provider_info("groq") else { assert false; return }
+    let .Some(mistral) = provider_info("mistral") else { assert false; return }
+    let .Some(or) = provider_info("openrouter") else { assert false; return }
+
+    // Coding mode sends strictly [system, user] (single user message for strict-alternation templates).
+    let gb = completions_request_body(groq, WirePrompt {
+        prompt: coding_in.clone(), instructions: "Sys", model_id: "llama-3.3-70b-versatile", thinking: "high", coding: true,
+    })?
+    assert gb.contains("\"stream\":true") && gb.contains("\"include_usage\":true")
+    assert gb.contains("\"role\":\"system\"") && gb.contains("Use pytest") && gb.contains("turns_left")
+    assert !gb.contains("reasoning_effort")
+    let gdoc = std.json.Cursor.new(gb)
+    let gmsgs = gdoc.field("messages")?
+    let count: u64 = 0
+    while gmsgs.next_elem()? is .Some(_) { count += 1 }
+    assert count == 2
+
+    let mb = completions_request_body(mistral, WirePrompt {
+        prompt: "hi", instructions: "Sys", model_id: "devstral-medium-latest", thinking: "none", coding: false,
+    })?
+    assert !mb.contains("stream_options")
+
+    let orb = completions_request_body(or, WirePrompt {
+        prompt: "hi", instructions: "Sys", model_id: "deepseek/deepseek-r1", thinking: "xhigh", coding: false,
+    })?
+    assert orb.contains("\"reasoning_effort\":\"high\"")
+    let orb_none = completions_request_body(or, WirePrompt {
+        prompt: "hi", instructions: "Sys", model_id: "deepseek/deepseek-r1", thinking: "none", coding: false,
+    })?
+    assert orb_none.contains("\"reasoning_effort\":\"none\"")
+
+    let ab = anthropic_request_body(WirePrompt {
+        prompt: coding_in.clone(), instructions: "Sys", model_id: "claude-sonnet-4-6", thinking: "high", coding: true,
+    })?
+    assert ab.contains("\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":8192}")
+    assert ab.contains("\"cache_control\":{\"type\":\"ephemeral\"}") && ab.contains("\"max_tokens\":16384")
+    let ab_none = anthropic_request_body(WirePrompt {
+        prompt: "hi", instructions: "Sys", model_id: "claude-sonnet-4-6", thinking: "none", coding: false,
+        max_output_tokens: .Some(64),
+    })?
+    assert !ab_none.contains("\"thinking\"") && ab_none.contains("\"max_tokens\":64")
+    // Incompatible Anthropic thinking budget vs caller max_output_tokens must fail rather than inflate.
+    let bad_ant: Option<str> = try anthropic_request_body(WirePrompt {
+        prompt: "hi", instructions: "", model_id: "claude-sonnet-4-6", thinking: "low", coding: false,
+        max_output_tokens: .Some(64),
+    })
+    assert bad_ant.is_none()
+
+    // Gemini thinking mappings: 2.5 Pro, 3 Pro, and 3.1 Pro reject none; 3+ clamps xhigh to HIGH (never XHIGH).
+    assert (try selected_model("google/gemini-2.5-pro", "none")).is_err()
+    assert (try selected_model("google/gemini-3-pro", "none")).is_err()
+    assert (try selected_model("google/gemini-3.1-pro-preview", "none")).is_err()
+    assert (try selected_model("google/gemini-3.1-pro", "none")).is_err()
+    assert (try gemini_thinking_json("gemini-3.1-pro-preview", "none")).is_err()
+    assert selected_model("google/gemini-2.5-flash", "none")? == "google/gemini-2.5-flash"
+    assert selected_model("google/gemini-3-flash", "none")? == "google/gemini-3-flash"
+    let g25 = gemini_request_body(WirePrompt {
+        prompt: coding_in.clone(), instructions: "Sys", model_id: "gemini-2.5-pro", thinking: "medium", coding: true,
+    })?
+    assert g25.contains("\"thinkingBudget\":4096") && !g25.contains("thinkingLevel")
+    // Gemini 2.5 xhigh gets guaranteed headroom above thinkingBudget; incompatible explicit cap fails cleanly.
+    let g25_xh = gemini_request_body(WirePrompt {
+        prompt: coding_in.clone(), instructions: "Sys", model_id: "gemini-2.5-pro", thinking: "xhigh", coding: true,
+    })?
+    let bounded = gemini_request_body(WirePrompt {
+        prompt: coding_in.clone(), instructions: "Sys", model_id: "gemini-2.5-pro", thinking: "xhigh", coding: false, max_output_tokens: .Some(16384),
+    })?
+    assert bounded.contains("\"maxOutputTokens\":16384")
+    assert g25_xh.contains("\"thinkingBudget\":12288") && g25_xh.contains("\"maxOutputTokens\":20480")
+    let bad_g25_cap: Option<str> = try gemini_request_body(WirePrompt {
+        prompt: "hi", instructions: "", model_id: "gemini-2.5-pro", thinking: "high", coding: false,
+        max_output_tokens: .Some(4096),
+    })
+    assert bad_g25_cap.is_none()
+    let g3p = gemini_request_body(WirePrompt {
+        prompt: "hi", instructions: "Sys", model_id: "gemini-3-pro", thinking: "xhigh", coding: false,
+    })?
+    assert g3p.contains("\"thinkingLevel\":\"HIGH\"") && !g3p.contains("XHIGH") && !g3p.contains("thinkingBudget")
+    let g31_low = gemini_request_body(WirePrompt {
+        prompt: "hi", instructions: "Sys", model_id: "gemini-3.1-pro-preview", thinking: "low", coding: false,
+    })?
+    assert g31_low.contains("\"thinkingLevel\":\"LOW\"") && !g31_low.contains("MINIMAL")
+    let g31_med = gemini_request_body(WirePrompt {
+        prompt: "hi", instructions: "Sys", model_id: "gemini-3.1-pro-preview", thinking: "medium", coding: false,
+    })?
+    assert g31_med.contains("\"thinkingLevel\":\"MEDIUM\"") && !g31_med.contains("MINIMAL")
+    let g31_xh = gemini_request_body(WirePrompt {
+        prompt: "hi", instructions: "Sys", model_id: "gemini-3.1-pro-preview", thinking: "xhigh", coding: false,
+    })?
+    assert g31_xh.contains("\"thinkingLevel\":\"HIGH\"") && !g31_xh.contains("XHIGH")
+    let g3f = gemini_request_body(WirePrompt {
+        prompt: "hi", instructions: "Sys", model_id: "gemini-3-flash", thinking: "xhigh", coding: false,
+    })?
+    assert g3f.contains("\"thinkingLevel\":\"HIGH\"") && !g3f.contains("XHIGH")
+    let g20 = gemini_request_body(WirePrompt {
+        prompt: "hi", instructions: "Sys", model_id: "gemini-2.0-flash", thinking: "high", coding: false,
+    })?
+    assert !g20.contains("thinkingConfig")
+}
+
+test "stream response.created handles empty id on non-OpenAI and classifies incomplete_details.reason" {
+    // First response.created with empty id and non-empty model succeeds on non-OpenAI; duplicate fails.
+    let s1 = Stream { provider: "anthropic", expected: "claude-sonnet-4-6" }
+    let created = "{\"type\":\"response.created\",\"response\":{\"id\":\"\",\"model\":\"claude-sonnet-4-6\",\"status\":\"in_progress\",\"output\":[]}}"
+    receive(mut s1, created)?
+    assert s1.created && s1.model == "claude-sonnet-4-6"
+    assert (try receive(mut s1, created)).is_err()
+
+    // response.incomplete with content_filter classifies as refused (not output_limit) while preserving usage.
+    let s2 = Stream { provider: "openai", expected: RESPONSE_MODEL }
+    receive(mut s2, "{\"type\":\"response.incomplete\",\"response\":{\"id\":\"r_cf\",\"model\":\"$RESPONSE_MODEL\",\"status\":\"incomplete\",\"output\":[],\"incomplete_details\":{\"reason\":\"content_filter\"},\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}")?
+    assert s2.settled && s2.refused && !s2.truncated && s2.usage.is_some()
+    let cf_res = try final_text(move s2)
+    assert cf_res is .Err(e) && e.reason == .Some("refused")
+
+    // response.incomplete with unknown reason fails as provider_error (not output_limit).
+    let s3 = Stream { provider: "openai", expected: RESPONSE_MODEL }
+    let unk = try receive(mut s3, "{\"type\":\"response.incomplete\",\"response\":{\"id\":\"r_u\",\"model\":\"$RESPONSE_MODEL\",\"status\":\"incomplete\",\"output\":[],\"incomplete_details\":{\"reason\":\"pause_turn\"}}}")
+    assert unk is .Err(e) && e.reason == .Some("provider_error")
+
+    // Native OpenAI streams ignore response.metadata (even with partial usage missing output_tokens)
+    // so intermediate metadata cannot fail decoding or become final usage;
+    // translated non-OpenAI adapters still record terminal usage via response.metadata.
+    let s4 = Stream { provider: "openai", expected: RESPONSE_MODEL }
+    receive(mut s4, "{\"type\":\"response.metadata\",\"usage\":{\"input_tokens\":12}}")?
+    receive(mut s4, "{\"type\":\"response.metadata\",\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}")?
+    assert s4.usage.is_none()
+    let s5 = Stream { provider: "groq", expected: "llama-3.3-70b-versatile" }
+    receive(mut s5, "{\"type\":\"response.metadata\",\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}")?
+    assert s5.usage is .Some(u5) && u5.input_tokens == 10 && u5.output_tokens == 4
+
+    // Settled tool_calls incomplete event marks stream settled + tool_rejected with usage preserved.
+    let s6 = Stream { provider: "groq", expected: "llama-3.3-70b-versatile" }
+    receive(mut s6, "{\"type\":\"response.incomplete\",\"response\":{\"id\":\"r_tc\",\"model\":\"llama-3.3-70b-versatile\",\"status\":\"incomplete\",\"output\":[],\"incomplete_details\":{\"reason\":\"tool_calls\"},\"usage\":{\"input_tokens\":31,\"output_tokens\":12}}}")?
+    assert s6.settled && s6.tool_rejected && s6.usage is .Some(u6) && u6.input_tokens == 31 && u6.output_tokens == 12
+    let tc_res = try final_text(move s6, true)
+    assert tc_res is .Err(e) && e.reason.is_none()
+
+    // decode_opt_model uses fallback ONLY when omitted (empty raw JSON), rejecting explicit null/non-strings.
+    assert decode_opt_model("", "anthropic/claude-sonnet-4-6")? == "anthropic/claude-sonnet-4-6"
+    assert decode_opt_model("\"groq/llama-3.3-70b-versatile\"", "anthropic/claude-sonnet-4-6")? == "groq/llama-3.3-70b-versatile"
+    assert decode_opt_model("\"\"", "anthropic/claude-sonnet-4-6")? == ""
+    for bad_raw in ["null", "123", "true", "{}", "[]"] {
+        assert (try decode_opt_model(bad_raw, "anthropic/claude-sonnet-4-6")).is_err()
+    }
+}
+
+test "provider catalog parser handles OpenAI-compat, Gemini, and Together top-level arrays" {
+    let oa_body = "{\"data\":[{\"id\":\"qwen3-coder\"},{\"id\":\"bad\\nid\"},{\"id\":\"deepseek/deepseek-r1:free\"}]}"
+    assert provider_catalog_models("openrouter", .OpenAiCompletions, oa_body)? ==
+        "openrouter/qwen3-coder\nopenrouter/deepseek/deepseek-r1:free\n"
+    let gg_body = "{\"models\":[{\"name\":\"models/gemini-2.5-pro\",\"supportedGenerationMethods\":[\"generateContent\",\"countTokens\"]},{\"name\":\"models/text-embedding-004\",\"supportedGenerationMethods\":[\"embedContent\"]},{\"name\":\"models/empty-cap\",\"supportedGenerationMethods\":[]},{\"name\":\"models/bad?q=1\",\"supportedGenerationMethods\":[\"generateContent\"]},{\"name\":\"models/gemini-3-flash\"}]}"
+    assert provider_catalog_models("google", .GoogleGemini, gg_body)? ==
+        "google/gemini-2.5-pro\ngoogle/gemini-3-flash\n"
+    let tog_body = "[{\"id\":\"Qwen/Qwen2.5-Coder-32B-Instruct\"},{\"id\":\"bad\\nid\"},{\"id\":\"meta-llama/Llama-3.3-70B-Instruct-Turbo\"}]"
+    assert provider_catalog_models("together", .OpenAiCompletions, tog_body)? ==
+        "together/Qwen/Qwen2.5-Coder-32B-Instruct\ntogether/meta-llama/Llama-3.3-70B-Instruct-Turbo\n"
+    // Path-based local model IDs are allowed for local/custom providers and rejected for hosted providers.
+    assert selected_model("llama.cpp//models/qwen3-coder.gguf", "none")? == "llama.cpp//models/qwen3-coder.gguf"
+    assert (try selected_model("google//models/gemini-2.5-pro", "high")).is_err()
+    let ll_body = "{\"data\":[{\"id\":\"/models/qwen3-coder.gguf\"}]}"
+    assert provider_catalog_models("llama.cpp", .OpenAiCompletions, ll_body)? == "llama.cpp//models/qwen3-coder.gguf\n"
+    // Connect-phase timeout is pre-transmission (51); Header/Idle/Total timeouts, Tls, and Downgrade stay uncertain (45).
+    assert pretransmission_code(.Connect { detail: "refused" }) == 51
+    assert pretransmission_code(.Timeout { phase: .Connect }) == 51
+    assert pretransmission_code(.Timeout { phase: .Header }) == 45
+    assert pretransmission_code(.Timeout { phase: .Idle }) == 45
+    assert pretransmission_code(.Timeout { phase: .Total }) == 45
+    assert pretransmission_code(.Tls { kind: .Handshake, detail: "eof" }) == 45
+    assert pretransmission_code(.Downgrade { target: "http://example.com" }) == 45
+    // wire_object rejects duplicate keys and concatenated JSON documents.
+    let dup_obj: Option<std.json.Cursor> = try wire_object("{\"role\":\"assistant\",\"role\":\"user\"}")
+    assert dup_obj.is_none()
+    let cat_obj: Option<std.json.Cursor> = try wire_object("{\"a\":1}{\"b\":2}")
+    assert cat_obj.is_none()
+    let ok_obj: Option<std.json.Cursor> = try wire_object("{\"role\":\"assistant\"}")
+    assert ok_obj.is_some()
+}
+
+test "sensitive marker scan catches OpenRouter and Gemini API key formats without blocking gsk_ code" {
+    let or_pfx = "or-v1-"
+    let gg_pfx = "zaSy"
+    assert (try check_sensitive("sk-${or_pfx}abcdef123456")).is_err()
+    assert (try check_sensitive("AI${gg_pfx}abcdef123456")).is_err()
+    check_sensitive("gsk_render_node_unref(node);")?
+}

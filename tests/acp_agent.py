@@ -30,7 +30,7 @@ def install_catalog(root):
     binary.unlink()
     binary.write_text(f'''#!{sys.executable}
 import os, sys
-if sys.argv[1:] == ['models']:
+if sys.argv[1:] == ['models', 'openai']:
     print('gpt-6.2-sol')
 else:
     os.execv({str(FIXTURE)!r}, sys.argv)
@@ -57,6 +57,7 @@ def exercise(root, cancel):
     original = source.read_text()
     script = adapter(root)
     if selection:
+        env['EULER_MODEL'] = 'openai/gpt-6.3-astra'
         install_catalog(root)
     with sp.Popen([sys.executable, script], cwd=work, env=env,
                   stdin=sp.PIPE, stdout=sp.PIPE, text=True) as p:

@@ -19,7 +19,7 @@ Run `./euler providers` to see every built-in provider, its wire protocol, its e
 | `fireworks` | `openai-completions` | `https://api.fireworks.ai/inference/v1` | `FIREWORKS_API_KEY` |
 | `together` | `openai-completions` | `https://api.together.xyz/v1` | `TOGETHER_API_KEY` |
 | `openrouter` | `openai-completions` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
-| `opencode-go` | `openai-completions` | `https://opencode.ai/zen/go/v1` | `OPENCODE_API_KEY` or `OPENCODE_GO_API_KEY` |
+| `opencode-go` | `openai-completions` | `https://opencode.ai/zen/go/v1` | `OPENCODE_GO_API_KEY` first, then `OPENCODE_API_KEY` |
 | `opencode` | `openai-completions` | `https://opencode.ai/zen/v1` | `OPENCODE_API_KEY` |
 | `llama.cpp` | `openai-completions` | `http://127.0.0.1:8080/v1` | `LLAMA_BASE_URL` (optional; use `http://127.0.0.1:9931` for `llama serve`), `LLAMA_API_KEY` (optional) |
 | `ollama` | `openai-completions` | `http://127.0.0.1:11434/v1` | `OLLAMA_HOST` (optional), `OLLAMA_API_KEY` (optional) |

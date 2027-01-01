@@ -1,0 +1,308 @@
+namespace euler_core
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CodeRequest {
+    prompt: str,
+    @std.Json(raw)
+    model: str = "",
+    thinking: str = euler_ai.THINKING,
+    work: Option<Work> = .None,
+    ask: bool = false,
+    max_calls: Option<u64> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CodePrompt { prompt: str, cursor: u64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Approval { token: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Resolution { token: str, output: str }
+
+@derive(std.Json)
+priv struct CodeStatus {
+    state: str, running: bool, cursor: u64, attempts: u64, turn_attempts: u64, max_calls: u64,
+    @std.Json(omit_empty)
+    proposal: Option<Action> = .None,
+    @std.Json(omit_empty)
+    token: Option<str> = .None,
+    @std.Json(omit_empty)
+    answer: Option<str> = .None,
+    @std.Json(omit_empty)
+    failure: Option<str> = .None,
+    @std.Json(omit_empty)
+    stop_reason: Option<str> = .None,
+}
+
+priv fn ask_enabled() -> bool needs { std.sys.Env } fails { jsonrpc.RpcError } {
+    match std.sys.Env.var("EULER_ASK") ?? "0" {
+        "0" => false,
+        "1" => true,
+        _ => fail invalid("set EULER_ASK to 1 for review or 0 for automatic execution"),
+    }
+}
+
+priv fn workspace_id() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.sys.Fs.stat(".")?
+    "${root.dev}:${root.inode}:${std.sys.Fs.read_link("/proc/self/cwd")?}"
+}
+
+priv fn code_status(c: Control) -> CodeStatus fails { jsonrpc.RpcError } {
+    let log = c.log
+    let s = CodeStatus { state: "ready", running: c.running, cursor: log.entries.len(), attempts: log.attempts, turn_attempts: log.turn_attempts,
+        max_calls: call_limit(log), failure: c.failure.clone() }
+    if !log.entries.is_empty() && step(log)? is .Stopped { reason } { s.stop_reason = .Some(reason.clone()) }
+    if c.running { s.state = "running"; return s }
+    if log.entries.is_empty() { return s }
+    let last = pending_step(log)?
+    if last is .Result { answer: .Some(answer), .. } {
+        s.state = "complete"
+        s.answer = .Some(answer.clone())
+        return s
+    }
+    if last is .Proposal { action, base } {
+        if action.tool == "finish" {
+            s.state = "complete"
+            s.answer = .Some(action.answer.clone())
+            return s
+        }
+        if requires_start(action, base) {
+            s.proposal = .Some(action.clone())
+            if !granted(log, action) {
+                s.state = "approval"
+                s.token = .Some(code_token(log)?)
+            }
+            return s
+        }
+    }
+    if (last is .Started { .. } && !prelaunch_cancelled(log)) || (last is .Call { .. } && log.turn_attempts < s.max_calls && !settled_call_stop(log)) {
+        s.state = "unknown"
+        s.token = .Some(code_token(log)?)
+        if last is .Started { .. } {
+            let back: u64 = if s.stop_reason.is_some() { 2 } else { 1 }
+            let .Proposal { action, .. } = step(log, back)? else { fail invalid("missing interrupted action") }
+            s.proposal = .Some(action.clone())
+        }
+    } else if last is .Call { .. } && !settled_final_stop(log) {
+        s.state = "failed"
+        if s.failure.is_none() { s.failure = .Some("coding call budget exhausted after an unrecorded final model call; the call may have used quota") }
+    } else if log.turn_attempts >= s.max_calls {
+        s.state = "failed"
+        if s.failure.is_none() { s.failure = .Some("coding call budget exhausted") }
+    } else if checkpoint(log) {
+        s.state = "checkpoint"
+        s.token = .Some(code_token(log)?)
+    } else if c.failure.is_some() { s.state = "failed" }
+    s
+}
+
+priv fn check_workspace(c: Control, relinquishing_grant: bool = false) fails { jsonrpc.RpcError } {
+    let .Code(.Begin { root, profile, work, autonomous, .. }) = c.log.entries[0].event else { fail invalid("not a coding journal") }
+    if root != c.code_root { fail invalid("resume in the original working directory") }
+    if c.ask && (autonomous.is_some() || (work is .Some(w) && !w.edit_paths.is_empty() &&
+        !code_finished(c.log) && c.log.turns == 0 && !(relinquishing_grant && code_turn_open(c.log)))) {
+        fail invalid("this journal permits automatic actions; start a new session with EULER_ASK=1")
+    }
+    let max_calls: Option<u64> = if work.is_none() { profile.max_attempts } else { .None }
+    if profile != coding_profile(profile.model, profile.thinking, work, profile.system, false, max_calls, profile.endpoint)? { fail invalid("coding provider settings changed; audit only") }
+    check_pinned_endpoint(c.provider_auth, profile)?
+}
+
+priv fn load_project_context() -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let st = std.sys.Fs.lstat("AGENTS.md") catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Note: skipped AGENTS.md (unreadable)")
+            return .None
+        },
+    }
+    if !(st.kind is .File) || st.nlink != 1 {
+        std.sys.Stdio.eprintln("Note: skipped AGENTS.md (not a regular single-link file)")
+        return .None
+    }
+    if st.len == 0 { return .None }
+    if st.len > MAX_TEXT {
+        std.sys.Stdio.eprintln("Note: skipped AGENTS.md (exceeds 16 KiB limit)")
+        return .None
+    }
+    let fd = std.sys.Fs.open("AGENTS.md", .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Note: skipped AGENTS.md (cannot open)")
+            return .None
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, MAX_TEXT) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Note: skipped AGENTS.md (cannot read)")
+            return .None
+        },
+    }
+    let text = std.bytes.Bytes.into_str(move bytes) ?? {
+        std.sys.Stdio.eprintln("Note: skipped AGENTS.md (not valid UTF-8)")
+        return .None
+    }
+    if text.contains("\0") {
+        std.sys.Stdio.eprintln("Note: skipped AGENTS.md (contains NUL bytes)")
+        return .None
+    }
+    if text.trim().is_empty() { return .None }
+    if is_euler_journal(text) {
+        std.sys.Stdio.eprintln("Note: skipped AGENTS.md (looks like an Euler journal)")
+        return .None
+    }
+    if (try check_sensitive(text, .Source)).is_err() {
+        std.sys.Stdio.eprintln("Note: skipped AGENTS.md (contains credential-like content)")
+        return .None
+    }
+    .Some(move text)
+}
+
+priv fn begin_code(mut c: Control, move task: CodeRequest) fails { jsonrpc.RpcError } {
+    if !c.log.entries.is_empty() { fail invalid("journal already started; inspect status") }
+    let .Some(key) = c.live_key else { fail invalid("coding requires rpc JOURNAL --code") }
+    let CodeRequest { prompt, model, thinking, work, ask, max_calls } = move task
+    let review = c.ask || ask
+    if review && work.is_some() { fail invalid("choose review or a work policy, not both") }
+    if work.is_some() && max_calls.is_some() { fail invalid("choose work or max_calls, not both") }
+    if work is .Some(w) { check_work(w, true)? }
+    let automatic = !review && work.is_none()
+    let req_model = from_ai(try euler_ai.decode_opt_model(model, c.provider_auth.default_model))?
+    let canonical = from_ai(try euler_ai.selected_model(req_model, thinking))?
+    if check_provider_auth(c.provider_auth, canonical) is .Some(msg) { fail invalid(msg) }
+    let endpoint = endpoint_for_model(c.provider_auth, canonical)
+    let profile = coding_profile(canonical, thinking, work, "", automatic, max_calls, endpoint)?
+    let autonomous: Option<bool> = if automatic { .Some(true) } else { .None }
+    let context = c.project_context.clone()
+    let _ = append(mut c.log, .Code(.Begin { key: key.clone(), root: c.code_root.clone(), prompt, profile, work, autonomous, context, version: .Some(VERSION.clone()) }))?
+    c.running = true
+}
+
+priv fn prompt_code(mut c: Control, cursor: u64, move prompt: str) fails { jsonrpc.RpcError } {
+    if c.running { fail invalid("already running") }
+    if !coding(c.log) { fail invalid("start a coding journal first") }
+    if cursor != c.log.entries.len() { fail invalid("stale cursor") }
+    check_workspace(c, true)?
+    if c.log.entries[0].event is .Code(.Begin { profile, .. }) {
+        if check_provider_auth(c.provider_auth, profile.model) is .Some(msg) { fail invalid(msg) }
+    }
+    // A stopped tool can need Call, Proposal, Started, Stopped and Resolved.
+    let next_limit = if c.log.entries[0].event is .Code(.Begin { work: .None, profile, .. }) {
+        profile.max_attempts ?? CODE_CALLS
+    } else { CODE_CALLS }
+    if c.log.entries.len() + 1 + 5 * next_limit > MAX_ENTRIES { fail invalid("journal full; start a new thread") }
+    let _ = append(mut c.log, .Code(.Turn { prompt, renewed: .Some(true) }))?
+    c.failure = .None
+    c.running = true
+}
+
+// Consuming a token and starting the operation are one durable event. After
+// restart no in-memory running flag survives, so Started can only be resolved.
+priv fn continue_code(mut c: Control, method: str, move token: str, move output: str = "") fails { jsonrpc.RpcError } {
+    if c.running { fail invalid("already running") }
+    if !coding(c.log) { fail invalid("start a coding journal first") }
+    check_workspace(c)?
+    if code_finished(c.log) {
+        if method == "resume" { return }
+        fail invalid("coding run complete")
+    }
+    if c.log.entries[0].event is .Code(.Begin { profile, .. }) {
+        if check_provider_auth(c.provider_auth, profile.model) is .Some(msg) { fail invalid(msg) }
+    }
+    let last = pending_step(c.log)?
+    if method == "resolve" {
+        let _ = append(mut c.log, .Code(.Resolved { token, output }))?
+    } else if method == "approve" || method == "deny" {
+        let decision: Coding = if method == "approve" { .Started { token, automatic: .None } } else { .Denied { token } }
+        let _ = append(mut c.log, .Code(move decision))?
+    } else if last is .Started { .. } && !prelaunch_cancelled(c.log) {
+        fail invalid("unknown tool outcome; inspect the workspace and resolve, never retry automatically")
+    } else if last is .Call { .. } {
+        if c.log.turn_attempts >= call_limit(c.log) {
+            if !settled_final_stop(c.log) {
+                fail invalid("coding call budget exhausted after an unrecorded final model call; the call may have used quota")
+            }
+            fail invalid("coding call budget exhausted")
+        }
+        if checkpoint(c.log) {
+            if token != code_token(c.log)? { fail invalid("current checkpoint token required") }
+            let _ = append(mut c.log, .Code(.Call { retry: "" }))?
+        } else if settled_call_stop(c.log) {
+            if !token.is_empty() { fail invalid("unexpected retry token") }
+            let _ = append(mut c.log, .Code(.Call { retry: "" }))?
+        } else {
+            let _ = append(mut c.log, .Code(.Call { retry: token }))?
+        }
+    } else if checkpoint(c.log) {
+        if token != code_token(c.log)? { fail invalid("current checkpoint token required") }
+    } else if last is .Started { .. } {
+        if !token.is_empty() { fail invalid("unexpected retry token") }
+        if c.log.turn_attempts >= call_limit(c.log) { fail invalid("coding call budget exhausted") }
+    } else {
+        if prelaunch_cancelled(c.log) && (last is .Begin { .. } || last is .Turn { .. }) {
+            fail invalid("turn was cancelled before launch; send a new prompt")
+        }
+        if !token.is_empty() { fail invalid("unexpected retry token") }
+        let needs_call = true
+        if last is .Proposal { action, base } && requires_start(action, base) {
+            // A crash may have persisted the proposal but not its start record.
+            if !granted(c.log, action) { fail invalid("approve or deny the pending proposal") }
+            start_automatic(mut c.log)?
+            needs_call = false
+        }
+        if needs_call && c.log.turn_attempts >= call_limit(c.log) { fail invalid("coding call budget exhausted") }
+    }
+    c.failure = .None
+    c.running = method == "resume" || !checkpoint(c.log)
+}
+
+priv fn code_rpc(mut c: Control, req: jsonrpc.RequestView, mut out: jsonrpc.ResultWriter) fails { jsonrpc.RpcError } {
+    if req.method_eq("results") {
+        if !code_finished(c.log) { fail invalid("results need a completed run") }
+        if step(c.log)? is .Result { answer: .Some(answer), .. } {
+            let .Proposal { action, .. } = step(c.log, 2)? else { fail invalid("missing coding edit") }
+            out.value(Action { tool: "finish", basis: action.basis.clone(), answer: answer.clone() })
+        } else {
+            let .Proposal { action, .. } = step(c.log)? else { fail invalid("missing coding result") }
+            out.value(action)
+        }
+        return
+    }
+    if !req.method_eq("status") {
+        if c.code_root.is_empty() { fail invalid("coding requires rpc JOURNAL --code") }
+        if req.method_eq("start") {
+            begin_code(mut c, req.decode_params<CodeRequest>()?)?
+        } else if req.method_eq("prompt") {
+            let task = req.decode_params<CodePrompt>()?
+            prompt_code(mut c, task.cursor, move task.prompt)?
+        } else if req.method_eq("approve") || req.method_eq("deny") {
+            let grant = req.decode_params<Approval>()?
+            continue_code(mut c, if req.method_eq("approve") { "approve" } else { "deny" }, move grant.token)?
+        } else if req.method_eq("resolve") {
+            let grant = req.decode_params<Resolution>()?
+            continue_code(mut c, "resolve", move grant.token, move grant.output)?
+        } else if req.method_eq("resume") {
+            let grant = req.decode_opt_params<Approval>()?
+            continue_code(mut c, "resume", if grant is .Some(g) { g.token.clone() } else { "" })?
+        } else if req.method_eq("cancel") {
+            if c.running {
+                c.running = false
+            } else if !c.log.entries.is_empty() && step(c.log)? is .Proposal { action, base } &&
+                requires_start(action, base) && !granted(c.log, action) {
+                check_workspace(c)?
+                if c.log.entries.len() + 2 > MAX_ENTRIES { fail invalid("journal full") }
+                let _ = append(mut c.log, .Code(.Denied { token: code_token(c.log)? }))?
+                let _ = append(mut c.log, .Code(.Stopped { reason: "cancelled", usage: .None }))?
+            } else if !c.log.entries.is_empty() && checkpoint(c.log) && can_cancel_before_launch(step(c.log)?) {
+                check_workspace(c)?
+                record_stop(mut c, "cancelled_before_launch")?
+            }
+        } else { fail jsonrpc.RpcError.method_not_found() }
+    }
+    out.value(code_status(c)?)
+}

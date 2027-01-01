@@ -1,0 +1,29 @@
+namespace embedded
+
+test "help is pipeable" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs } {
+        std.sys.Env.Test.push_arg("--help")
+        assert euler.main()? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("verify examples/visits.jsonl")
+    }
+}
+
+test "a host can restore a manual session and dispatch without a journal file" {
+    let run = euler_core.Session.new()
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"submit\",\"params\":{\"goal\":\"synthesize\",\"key\":\"visits\",\"tasks\":[\"stratify\"],\"concurrency\":1}}"
+    let .Some(reply) = run.request(request) else { assert false; return }
+    assert std.json.Cursor.new(reply.view_of()).field("result")?.as_u64()? == 1
+    let restored = euler_core.Session.new()
+    let line = run.entry(1)?
+    restored.replay(line)?
+    assert (try restored.replay(line)).is_err()
+    let .Some(work) = restored.request("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"dispatch\",\"params\":{\"evidence\":\"sales\"}}") else { assert false; return }
+    let calls = std.json.Cursor.new(work.view_of()).field("result")?.field("pending")?
+    let .Some(call) = calls.next_elem()? else { assert false; return }
+    assert call.as_u64()? == 3 && calls.next_elem()?.is_none()
+}
+
+test "a provider consumer distinguishes Groq from Grok without starting an agent" {
+    assert euler_ai.selected_model("groq/llama-3.3-70b-versatile", "low")? == "groq/llama-3.3-70b-versatile"
+    assert euler_ai.selected_model("grok-4", "low")? == "xai/grok-4"
+}

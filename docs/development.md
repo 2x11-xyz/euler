@@ -6,7 +6,7 @@ Blood fetches and links the AWS-LC TLS backend at build time. Its TLS integratio
 ## Build from source
 
 Linux ARM64 is the only tested platform and the only one with a
-[prebuilt binary](https://github.com/2x11-xyz/euler/releases/tag/v0.1.0-alpha.2) (glibc 2.36+).
+[prebuilt binary](https://github.com/2x11-xyz/euler/releases) (glibc 2.36+).
 Linux x86-64 builds are experimental. Euler relies on Linux’s `/proc`, so it
 doesn’t run natively on macOS or Windows.
 
@@ -31,6 +31,16 @@ The version comes from your checkout and may be newer than the published binary.
 You can now [start coding](coding.md) with the absolute path to `./euler`, or
 [inspect the sample investigation offline](research.md#verify-a-run-offline).
 Neither requires installing Euler on your `PATH`.
+
+## Embedding Euler
+
+The workspace builds one executable. No daemon or separate package installation is needed.
+
+- [`packages/euler-ai`](../packages/euler-ai) (`euler_ai`) depends only on Blood's `http` package. Use `selected_model`, `provider_info` and `catalog` for discovery. `generate` takes a `TextRequest` with a plain model ID, a token and a caller-provided `Output` service for [stream events](clients.md#stream-one-text-reply). `Stdout` is one implementation. It does not load a ChatGPT session, run tools or access a journal.
+- [`packages/euler-core`](../packages/euler-core) (`euler_core`) adds agent runs, tool execution, authentication, replay and recovery. `Session.new()` supports in-memory manual JSON-RPC requests, `entry(id)` and replay without host services. The embedding application owns durability. See [the consumer test](../tests/embedded.blood).
+- The root `euler` application grants native services and dispatches the CLI or an isolated worker. `fixture.main` is a separate test executable.
+
+To consume a package in another Blood 0.0.30 workspace, include its directory as a member (include both siblings for core) and use the corresponding `Dep` in [package.blood](../package.blood). Copy the HTTP grants from [workspace.blood](../workspace.blood). For AI alone, with no direct `tls` dependency, add `Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }`. Run `blood pkg lock`. The capability ceilings include `http`'s transitive requirements; a pure call does not require providing those services.
 
 ## Offline process tests
 

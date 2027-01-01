@@ -1,0 +1,44 @@
+namespace euler_ai
+
+pub const MAX_FRAME: u64 = 1_048_576
+
+pub struct Error { message: str, reason: Option<str> = .None }
+
+priv fn invalid(move message: str) -> Error { Error { message } }
+
+priv fn stop_error(reason: str, move message: str) -> Error {
+    Error { message, reason: .Some(reason.clone()) }
+}
+
+pub fn unique_json(value: std.json.Cursor, depth: u64) fails { std.json.Bad, Error } {
+    if depth > 32 { fail invalid("JSON data nested too deeply") }
+    let cursor = value
+    if value.kind()? == .Object {
+        let seen = Set.new<str>()
+        while cursor.next_field()? is .Some(field) {
+            if !seen.insert(field.key_str()?) { fail invalid("duplicate JSON field") }
+            unique_json(field.value, depth + 1)?
+        }
+    } else if value.kind()? == .Array {
+        while cursor.next_elem()? is .Some(item) { unique_json(item, depth + 1)? }
+    }
+}
+
+pub fn feed(mut pending: std.bytes.Bytes, bytes: [u8], limit: u64, consume: [u8] -> () fails E)
+    fails { E, Error } {
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] != '\n' { continue }
+        if pending.len() + (i - start) > limit { fail invalid("oversized line") }
+        if pending.is_empty() {
+            consume(bytes[start..i])?
+        } else {
+            pending.push_bytes(bytes[start..i])
+            consume(pending.view_of())?
+            pending.clear()
+        }
+        start = i + 1
+    }
+    pending.push_bytes(bytes[start..])
+    if pending.len() > limit { fail invalid("oversized line") }
+}

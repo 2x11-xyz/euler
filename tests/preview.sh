@@ -14,8 +14,8 @@ work=$(mktemp -d "$out/preview.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work"/{examples,integrations,tests,target}
 cp integrations/*.py "$work/integrations/"
-cp package.blood package.lock "$work/"
-cp -R src "$work/"
+cp package.blood workspace.blood package.lock "$work/"
+cp -R src packages "$work/"
 cp examples/{visits.json,visits.jsonl,visits-policy.json,triage.json} "$work/examples/"
 cp tests/*.blood tests/*.py "$work/tests/"
 cd "$work"

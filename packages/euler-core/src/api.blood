@@ -1,0 +1,49 @@
+namespace euler_core
+
+priv fn from_ai<T>(move result: Result<T, euler_ai.Error>) -> T fails { jsonrpc.RpcError } {
+    match move result {
+        .Ok(value) => value,
+        .Err(e) => {
+            if e.reason is .Some(reason) { fail stop_error(reason, move e.message) }
+            fail invalid(move e.message)
+        },
+    }
+}
+
+priv fn check_sensitive(text: str, mode: euler_ai.Scan = .Strict) fails { jsonrpc.RpcError } {
+    from_ai(try euler_ai.check_sensitive(text, mode))?
+}
+
+priv fn unique_json(value: std.json.Cursor, depth: u64) fails { std.json.Bad, jsonrpc.RpcError } {
+    euler_ai.unique_json(value, depth) catch {
+        euler_ai.Error { message, .. } => fail invalid(move message),
+        _ => ?,
+    }
+}
+
+priv fn feed(mut pending: std.bytes.Bytes, bytes: [u8], limit: u64, consume: [u8] -> () fails E)
+    fails { E, jsonrpc.RpcError } {
+    euler_ai.feed(mut pending, bytes, limit, consume) catch {
+        euler_ai.Error { message, .. } => fail invalid(move message),
+        _ => ?,
+    }
+}
+
+/// Embedded, in-memory manual runs. No filesystem, child process or network required.
+pub struct Session { priv state: Control = Control {} }
+
+pub fn Session.new() -> Session { Session {} }
+
+/// Replay one complete journal entry, enforcing the same invariants as `euler verify`.
+pub fn Session.replay(mut s: Session, line: [u8]) fails { jsonrpc.RpcError } {
+    replay(mut s.state.log, line)?
+}
+
+/// Handle one JSON-RPC frame. The host owns persistence and transport.
+pub fn Session.request(mut s: Session, frame: [u8]) -> Option<std.bytes.Bytes> {
+    request_frame(mut s.state, frame)
+}
+
+pub fn Session.entry(s: Session, id: u64) -> str fails { jsonrpc.RpcError } {
+    std.json.encode(s.state.log.entries[index(s.state.log, id)?])
+}

@@ -1,0 +1,40 @@
+namespace euler_core
+
+test "provider auth isolation and endpoint pinning work cleanly" {
+    let auth = ProviderAuth {
+        live: true,
+        chat_status: .Inaccessible,
+        keys: ["ANTHROPIC_API_KEY", "GROQ_API_KEY"],
+        custom_base_err: .Some("provider openai-compatible requires EULER_BASE_URL"),
+        llama_base_err: .None,
+        ollama_base_err: .None,
+        custom_base_url: .None,
+        llama_base_url: .Some("http://127.0.0.1:8080/v1"),
+        ollama_base_url: .Some("http://127.0.0.1:11434/v1"),
+        default_model: "ollama/qwen2.5-coder:7b",
+    }
+    assert check_provider_auth(auth, "openai/gpt-6.3-astra") == .Some(CHAT_PERMS_ERROR)
+    assert check_provider_auth(auth, "anthropic/claude-sonnet-4-6").is_none()
+    assert check_provider_auth(auth, "groq/llama-3.3-70b-versatile").is_none()
+    assert check_provider_auth(auth, "llama.cpp/qwen3-coder").is_none()
+    assert check_provider_auth(auth, "ollama/qwen2.5-coder:7b").is_none()
+    assert check_provider_auth(auth, "openai-compatible/local").is_some()
+    assert check_provider_auth(auth, "google/gemini-2.5-pro") is .Some(msg) && msg.contains("GEMINI_API_KEY")
+
+    // Endpoint pinning detects changed AND missing endpoints before sending history.
+    let pinned = Profile {
+        model: "llama.cpp/qwen3-coder", thinking: "none", system: "s", max_attempts: .Some(5),
+        endpoint: .Some("http://127.0.0.1:8080/v1"),
+    }
+    check_pinned_endpoint(auth, pinned)?
+    let drifted = Profile {
+        model: "llama.cpp/qwen3-coder", thinking: "none", system: "s", max_attempts: .Some(5),
+        endpoint: .Some("http://127.0.0.1:9931/v1"),
+    }
+    assert (try check_pinned_endpoint(auth, drifted)).is_err()
+    let unpinned = Profile {
+        model: "llama.cpp/qwen3-coder", thinking: "none", system: "s", max_attempts: .Some(5),
+        endpoint: .None,
+    }
+    assert (try check_pinned_endpoint(auth, unpinned)).is_err()
+}

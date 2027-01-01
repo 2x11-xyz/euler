@@ -1,13 +1,13 @@
 namespace euler
 
 // Only this test entrypoint resolves the deterministic wire fixture on PATH.
-priv fn fixture_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.os.Libc, Metadata, TerminalInput } fails { std.sys.IoError } {
+priv fn fixture_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.os.Libc, euler_core.Metadata, euler_core.TerminalInput } fails { std.sys.IoError } {
     let args = std.os.args()
-    cli("responses", args)?
+    euler_core.cli("responses", args)?
 }
 
 priv fn fixture_tokens_only() -> bool needs { std.sys.Env } {
-    for name in PROVIDER_KEY_ENVS {
+    for name in euler_ai.PROVIDER_KEY_ENVS {
         if std.sys.Env.var(name) is .Some(v) && !v.is_empty() && v != "fixture-token" {
             return false
         }
@@ -20,7 +20,7 @@ priv fn fixture_stream(port: str) -> u8
     fails { std.sys.IoError } {
     if !fixture_tokens_only() { return 1 }
     for c in port.chars() { if c < 48 || c > 57 { return 1 } }
-    stream_text("http://127.0.0.1:$port", .Some(.{ allow_http: true, allow_private_ips: true })) catch {
+    euler_core.stream_text("http://127.0.0.1:$port", .Some(.{ allow_http: true, allow_private_ips: true })) catch {
         jsonrpc.RpcError { message, .. } => { std.sys.Stdio.eprintln(message); 1u8 },
         _ => ?,
     }
@@ -35,18 +35,18 @@ priv fn fixture_wire(args: Vec<str>) -> u8
     let model = args[3]
     let thinking = args[4]
     for c in port.chars() { if c < 48 || c > 57 { return 1 } }
-    let canonical = selected_model(model, thinking) catch { jsonrpc.RpcError { .. } => return 48 }
-    let (provider_id, model_id) = split_canonical_model(canonical) catch { jsonrpc.RpcError { .. } => return 48 }
-    let .Some(info) = provider_info(provider_id) else { return 48 }
+    let canonical = euler_ai.selected_model(model, thinking) catch { euler_ai.Error { .. } => return 48 }
+    let (provider_id, model_id) = euler_ai.split_canonical_model(canonical) catch { euler_ai.Error { .. } => return 48 }
+    let .Some(info) = euler_ai.provider_info(provider_id) else { return 48 }
     // Fixture auth reads only synthetic env tokens, NEVER stored ChatGPT OAuth credentials from HOME.
-    let (ftok, falt) = provider_token(info) catch { jsonrpc.RpcError { .. } => return 41 }
+    let (ftok, falt) = euler_ai.provider_token(info) catch { euler_ai.Error { .. } => return 41 }
     let path = match info.api {
         .OpenAiResponses => "/v1/responses",
         .OpenAiCompletions => "/v1/chat/completions",
         .AnthropicMessages => "/v1/messages",
         .GoogleGemini => "/v1beta/models/$model_id:streamGenerateContent?alt=sse",
     }
-    run_provider_worker(WorkerCall {
+    euler_core.run_provider_worker(euler_core.WorkerCall {
         mode: mode.clone(),
         model_arg: model.clone(),
         thinking: thinking.clone(),
@@ -69,5 +69,5 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
         return provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
             std.sys.TlsRoots.Live, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, http.tls.Live } { euler.fixture_wire(args)? }
     }
-    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Live, std.sys.Poll.Live, std.os.Libc, euler.Metadata, euler.TerminalInput } { euler.fixture_cli()? }
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Live, std.sys.Poll.Live, std.os.Libc, euler_core.Metadata, euler_core.TerminalInput } { euler.fixture_cli()? }
 }

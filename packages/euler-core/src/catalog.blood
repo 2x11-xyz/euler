@@ -1,0 +1,83 @@
+namespace euler_core
+
+priv fn catalog_models(body: str) -> str fails { jsonrpc.RpcError } {
+    try {
+        let docs = std.json.Cursor.new(body)
+        let .Some(doc) = docs.next_doc()? else { fail invalid("empty ChatGPT model catalog") }
+        if docs.next_doc()?.is_some() { fail invalid("expected one ChatGPT model catalog") }
+        let models = doc.field("models")?
+        let lines = ""
+        while models.next_elem()? is .Some(item) {
+            if item.field("visibility")?.as_str()? != "list" { continue }
+            let slug = item.field("slug")?.as_str()?
+            let model = euler_ai.selected_model(slug, euler_ai.THINKING) catch { euler_ai.Error { .. } => continue }
+            if model != "openai/$slug" { continue }
+            lines.push("$slug\n")
+        }
+        if lines.is_empty() { fail invalid("no selectable models in ChatGPT model catalog") }
+        move lines
+    } catch {
+        std.json.Bad { .. } => fail invalid("malformed ChatGPT model catalog"),
+        _ => ?,
+    }
+}
+
+priv fn list_models() -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
+    fails { std.sys.IoError, jsonrpc.RpcError } {
+    let token = access_token()?
+    try {
+        let req = http.ClientRequest.get("https://api.openai.com/v1/models").with_bearer(token)?
+        let stream = http.HttpStream.open(req.with_timeout(.{ total_ms: 15_000 }), .{ max_body_bytes: .Some(MAX_FRAME) })?
+        defer http.HttpStream.close(move stream)
+        let status = stream.status()
+        if status != 200 { fail invalid("ChatGPT model catalog request failed (HTTP $status)") }
+        let body = stream.read_all_text()?
+        let lines = catalog_models(body)?
+        std.sys.Stdio.write_out(lines)?
+        0u8
+    } catch {
+        http.InvalidHeader.EmptyName => fail invalid("invalid ChatGPT authorization header"),
+        http.InvalidHeader.EmptyBearerToken => fail invalid("invalid ChatGPT authorization header"),
+        http.InvalidHeader.BadNameByte { .. } => fail invalid("invalid ChatGPT authorization header"),
+        http.InvalidHeader.BadValueByte { .. } => fail invalid("invalid ChatGPT authorization header"),
+        http.ClientError.Request { .. } => fail invalid("cannot connect to ChatGPT model catalog"),
+        http.ClientError.Response { .. } => fail invalid("cannot read ChatGPT model catalog"),
+        _ => ?,
+    }
+}
+
+priv fn list_provider_models(provider_id: str) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
+    fails { std.sys.IoError, jsonrpc.RpcError } {
+    let .Some(info) = euler_ai.provider_info(provider_id) else {
+        fail invalid("unsupported provider '$provider_id'; run euler providers")
+    }
+    let (token, alt_auth) = if info.id == "openai" {
+        match chat_session_status() {
+            .Present => (access_token()?, false),
+            .Inaccessible => fail invalid(CHAT_PERMS_ERROR.clone()),
+            .Absent => {
+                let .Some(key) = euler_ai.api_token("OPENAI_API_KEY") else { fail invalid(LOGIN_REQUIRED.clone()) }
+                (move key, false)
+            },
+        }
+    } else {
+        from_ai(try euler_ai.provider_token(info))?
+    }
+    let lines = from_ai(try euler_ai.catalog(info, token, alt_auth))?
+    std.sys.Stdio.write_out(lines)?
+    0
+}
+
+test "catalog lists only safe visible bare slugs in server order" {
+    let body = "{\"models\":[{\"visibility\":\"list\",\"slug\":\"gpt-6.2-sol\",\"display_name\":\"GPT Sol\"},"
+    body.push("{\"visibility\":\"hidden\",\"slug\":\"gpt-hidden\"},")
+    body.push("{\"visibility\":\"list\",\"slug\":\"gpt-unsafe\\nforged\"},")
+    body.push("{\"visibility\":\"list\",\"slug\":\"openai/gpt-prefixed\"},")
+    body.push("{\"visibility\":\"list\",\"slug\":\"gpt-5\"}]}")
+    assert catalog_models(body)? == "gpt-6.2-sol\ngpt-5\n"
+    assert (try catalog_models("{\"models\":[")).is_err()
+    assert (try catalog_models("{\"models\":[]}")).is_err()
+    assert (try catalog_models("{\"models\":[{\"visibility\":\"list\",\"slug\":\"gpt-bad\\u001b\"}]}")).is_err()
+}

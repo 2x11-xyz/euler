@@ -15,11 +15,9 @@ explanations the agents ruled out along the way.
 run `blood build -o ./euler` in the checkout ([build instructions](docs/development.md#build-from-source)).
 Linux ARM64 is tested; Linux x86-64 builds are experimental.
 
-> **Prebuilt binary notice:** The latest published GitHub release archive is currently
-> [v0.1.0-alpha.2](https://github.com/2x11-xyz/euler/releases/tag/v0.1.0-alpha.2) (Linux ARM64, glibc 2.36+), which
-> **predates** `OPENAI_API_KEY` coding auth, `-c`/`--continue`, plain-text redirected stdout, and the `EULER_EXEC`
-> sandbox wrapper hook. Do **not** rely on `EULER_EXEC` with `v0.1.0-alpha.2`; build from this checkout until
-> `v0.1.0-alpha.3` is published.
+> **Prebuilt binary:** Use `v0.1.0-alpha.3` from [Releases](https://github.com/2x11-xyz/euler/releases)
+> or build this checkout. Older archives lack multi-provider support. In particular, `v0.1.0-alpha.2`
+> does **not** enforce the `EULER_EXEC` wrapper.
 
 From the checkout, sign in with ChatGPT, export any supported provider API key (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `OPENCODE_API_KEY`, etc.), or point at local `llama.cpp` / Ollama (`./euler providers`):
 

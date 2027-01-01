@@ -1,0 +1,224 @@
+namespace euler_ai
+
+pub fn api_token(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(token) = std.sys.Env.var(name) else { return .None }
+    if token.is_empty() || token.starts_with("op://") { return .None }
+    let bytes: [u8] = token
+    for b in bytes { if b <= 32 || b > 126 { return .None } }
+    .Some(move token)
+}
+
+pub enum Delivery { Classifier, Worker(str), Text(str) }
+
+pub struct TransmitSpec {
+    info: ProviderInfo,
+    url: str,
+    token: str,
+    alt_auth: bool,
+    body: str,
+    model_id: str,
+    session: str,
+    text_mode: bool,
+}
+
+priv fn read_events(mut stream: http.HttpStream, consume: str -> () fails E, allow_multiline: bool = false) -> u8
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError, E } {
+    let parser = http.SseParser.new()
+    let done = false
+    while stream.next_sse(mut parser)? is .Some(event) {
+        if event.event == "error" { return 49 }
+        if done { return 44 }
+        if event.data == "[DONE]" { done = true; continue }
+        // Each wire event is one JSON value. On raw Responses forwarding, forbid CR/LF so
+        // a data field can never forge another line; translated adapters validate JSON via wire_object().
+        if event.data.len() > MAX_FRAME { return 44 }
+        if !allow_multiline && (event.data.contains("\n") || event.data.contains("\r")) { return 44 }
+        consume(event.data)?
+    }
+    // Fail closed if the stream disconnected mid-event before the terminating blank line.
+    let tail = std.text.from_utf8_lossy(parser.line.view_of())
+    if parser.event_type == "error" || tail == "event: error" || tail == "event:error" { return 49 }
+    if parser.has_data || !parser.event_type.is_empty() || (!tail.is_empty() && !tail.starts_with(":")) {
+        return 44
+    }
+    0
+}
+
+pub fn transmit(url: str, token: str, body: str, delivery: Delivery, move config: http.StreamConfig = .{}) -> u8
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, Output }
+    fails { std.sys.IoError } {
+    let opened = false
+    try {
+        let classifier = delivery is .Classifier
+        let timeout: u64 = if classifier { 15_000 } else { 600_000 }
+        let req = http.ClientRequest.post(url).with_text_body(body)
+            .with_timeout(.{ total_ms: timeout, headers_ms: timeout, idle_ms: timeout })
+            .with_bearer(token)?
+            .with_header("Content-Type", "application/json")?
+            .with_header("Accept", if classifier { "application/json" } else { "text/event-stream" })?
+        if delivery is .Worker(session) && !session.is_empty() { req = req.with_header("session-id", session)? }
+        config.max_body_bytes = .Some(if classifier { MAX_FRAME } else { 8 * MAX_FRAME })
+        let stream = http.HttpStream.open(req, config)?
+        opened = true
+        defer http.HttpStream.close(move stream)
+        let status = stream.status()
+        if classifier {
+            if status == 200 {
+                let data = stream.read_all_bytes()?
+                Output.write(data.view_of())?
+            }
+            Output.write("$status")?
+            return 0
+        }
+        if status != 200 { return http_failure_code(status) }
+        if delivery is .Text(model) {
+            let state = TextStream { stream: Stream { expected: model.clone() } }
+            let code = read_events(mut stream, { line => text_event(mut state, line)? })?
+            if code != 0 { return code }
+            text_finish(move state)?
+            return 0
+        }
+        read_events(mut stream, { line =>
+            Output.write(line)?
+            Output.write("\n")?
+        })?
+    } catch {
+        Error { .. } => 44u8,
+        http.InvalidHeader.EmptyName => 41u8,
+        http.InvalidHeader.EmptyBearerToken => 41u8,
+        http.InvalidHeader.BadNameByte { .. } => 41u8,
+        http.InvalidHeader.BadValueByte { .. } => 41u8,
+        http.ClientError.Request { kind, .. } => if !opened { pretransmission_code(kind) } else { 45u8 },
+        http.ClientError.Response { .. } => 46u8,
+        _ => ?,
+    }
+}
+
+priv fn pretransmission_code(kind: http.RequestError) -> u8 {
+    // Only errors that provably occur before TCP connection/request transmission.
+    // RequestError.Tls (can occur on reads/writes), RequestError.Downgrade (post-POST redirect),
+    // and Header/Idle/Total timeouts stay uncertain (45).
+    match kind {
+        .Connect { .. } | .Dns { .. } | .Timeout { phase: .Connect } |
+        .InvalidUrl { .. } | .InvalidHeader { .. } | .Insecure | .PrivateAddress { .. } => 51u8,
+        _ => 45u8,
+    }
+}
+
+pub fn transmit_provider(spec: TransmitSpec, move config: http.StreamConfig = .{}) -> u8
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, Output }
+    fails { std.sys.IoError } {
+    if spec.info.api == .OpenAiResponses {
+        let delivery = if spec.text_mode { Delivery.Text(spec.model_id.clone()) } else { Delivery.Worker(spec.session.clone()) }
+        return transmit(spec.url, spec.token, spec.body, delivery, move config)?
+    }
+    let opened = false
+    let observed_id = ""
+    let observed_model = ""
+    let observed_usage: Option<Usage> = .None
+    let code = try {
+        let timeout: u64 = 600_000
+        let req = http.ClientRequest.post(spec.url).with_text_body(spec.body)
+            .with_timeout(.{ total_ms: timeout, headers_ms: timeout, idle_ms: timeout })
+            .with_header("Content-Type", "application/json")?
+            .with_header("Accept", "text/event-stream")?
+        match spec.info.api {
+            .AnthropicMessages => {
+                req = req.with_header("anthropic-version", "2023-06-01")?
+                if spec.alt_auth { req = req.with_bearer(spec.token)? }
+                else { req = req.with_header("x-api-key", spec.token)? }
+            },
+            .GoogleGemini => {
+                req = req.with_header("x-goog-api-key", spec.token)?
+            },
+            .OpenAiCompletions => {
+                if !spec.token.is_empty() { req = req.with_bearer(spec.token)? }
+                if (spec.info.id == "opencode-go" || spec.info.id == "opencode") && !spec.session.is_empty() {
+                    req = req.with_header("x-opencode-session", spec.session)?
+                }
+                if spec.info.id == "openrouter" {
+                    req = req.with_header("HTTP-Referer", "https://github.com/2x11-xyz/euler")?
+                    req = req.with_header("X-Title", "Euler")?
+                }
+            },
+            .OpenAiResponses => {},
+        }
+        config.max_body_bytes = .Some(8 * MAX_FRAME)
+        let stream = http.HttpStream.open(req, config)?
+        opened = true
+        defer http.HttpStream.close(move stream)
+        let status = stream.status()
+        if status != 200 { return http_failure_code(status) }
+        match spec.info.api {
+            .OpenAiCompletions => {
+                let state = CompletionsState { provider_id: spec.info.id.clone(), expected_model: spec.model_id.clone(), text_mode: spec.text_mode }
+                let rc = read_events(mut stream, { line =>
+                    completions_event(mut state, line)?
+                    observed_id = state.id.clone()
+                    observed_model = state.model.clone()
+                    if state.has_terminal && state.usage.is_some() { observed_usage = state.usage.clone() }
+                }, true)?
+                if rc != 0 { rc } else { completions_finish(move state)?; 0u8 }
+            },
+            .AnthropicMessages => {
+                let state = AnthropicState { provider_id: spec.info.id.clone(), expected_model: spec.model_id.clone(), text_mode: spec.text_mode }
+                let rc = read_events(mut stream, { line =>
+                    anthropic_event(mut state, line)?
+                    observed_id = state.id.clone()
+                    observed_model = state.model.clone()
+                    if state.final_usage.is_some() { observed_usage = state.final_usage.clone() }
+                }, true)?
+                if rc != 0 { rc } else { anthropic_finish(move state)?; 0u8 }
+            },
+            .GoogleGemini => {
+                let state = GeminiState { provider_id: spec.info.id.clone(), expected_model: spec.model_id.clone(), text_mode: spec.text_mode }
+                let rc = read_events(mut stream, { line =>
+                    gemini_event(mut state, line)?
+                    observed_id = state.id.clone()
+                    observed_model = state.model.clone()
+                    if state.has_terminal && state.usage.is_some() { observed_usage = state.usage.clone() }
+                }, true)?
+                if rc != 0 { rc } else { gemini_finish(move state)?; 0u8 }
+            },
+            .OpenAiResponses => 0u8,
+        }
+    } catch {
+        Error { reason: .Some("provider_error"), .. } => 49u8,
+        Error { reason: .Some("output_limit"), .. } => 49u8,
+        Error { .. } => 44u8,
+        http.InvalidHeader.EmptyName => 41u8,
+        http.InvalidHeader.EmptyBearerToken => 41u8,
+        http.InvalidHeader.BadNameByte { .. } => 41u8,
+        http.InvalidHeader.BadValueByte { .. } => 41u8,
+        http.ClientError.Request { kind, .. } => if !opened { pretransmission_code(kind) } else { 45u8 },
+        http.ClientError.Response { .. } => 46u8,
+        _ => ?,
+    }
+    if code != 0 && !spec.text_mode && observed_usage.is_some() {
+        // Preserve observed billing evidence without settling or accepting any answer.
+        emit_canonical_incomplete(observed_id, observed_model, observed_usage, "stream_error")?
+    }
+    code
+}
+
+pub fn build_worker_body(info: ProviderInfo, req: WirePrompt) -> str fails { std.json.Bad, Error } {
+    match info.api {
+        .OpenAiResponses => if req.coding {
+            coding_response_body(req.prompt, req.instructions, req.model_id, req.thinking)?
+        } else {
+            response_body(req.prompt, req.instructions, req.model_id, req.thinking)
+        },
+        .OpenAiCompletions => completions_request_body(info, req)?,
+        .AnthropicMessages => anthropic_request_body(req)?,
+        .GoogleGemini => gemini_request_body(req)?,
+    }
+}
+
+pub fn http_failure_code(status: u16) -> u8 {
+    if status == 401 { return 41 }
+    if status == 403 { return 47 }
+    if status == 429 { return 42 }
+    // Definitive client rejections only; 408 and 5xx may have executed upstream.
+    if status >= 400 && status < 500 && status != 408 { return 43 }
+    49
+}

@@ -1,0 +1,212 @@
+namespace euler_core
+
+// Non-secret snapshot of configured provider availability for pure RPC handlers.
+priv struct ProviderAuth {
+    live: bool = false,
+    chat_status: ChatSession = .Absent,
+    keys: Vec<str> = [],
+    custom_base_err: Option<str> = .None,
+    llama_base_err: Option<str> = .None,
+    ollama_base_err: Option<str> = .None,
+    custom_base_url: Option<str> = .None,
+    llama_base_url: Option<str> = .None,
+    ollama_base_url: Option<str> = .None,
+    default_model: str = euler_ai.MODEL,
+}
+
+priv fn has_key_name(keys: Vec<str>, name: str) -> bool {
+    if name.is_empty() { return false }
+    for item in keys {
+        if item == name { return true }
+    }
+    false
+}
+
+priv fn inspect_provider_auth(program: str) -> ProviderAuth needs { std.sys.Env, std.sys.Fs } {
+    let default_model = resolve_default_model(program)
+    if program != SELF { return ProviderAuth { default_model } }
+    let keys = Vec.new<str>()
+    for name in euler_ai.PROVIDER_KEY_ENVS {
+        if euler_ai.api_token(name).is_some() { keys.push(name.clone()) }
+    }
+    let custom_base_err: Option<str> = .None
+    let custom_base_url: Option<str> = .None
+    match std.sys.Env.var("EULER_BASE_URL") {
+        .Some(v) => {
+            if v.trim().is_empty() { custom_base_err = .Some("provider openai-compatible requires EULER_BASE_URL") }
+            else {
+                let checked: Result<(str, bool), euler_ai.Error> = try euler_ai.normalize_base_url(v, false, false)
+                match move checked {
+                    .Ok((u, _)) => custom_base_url = .Some(move u),
+                    .Err(e) => custom_base_err = .Some(move e.message),
+                }
+            }
+        },
+        .None => custom_base_err = .Some("provider openai-compatible requires EULER_BASE_URL"),
+    }
+    let llama_base_err: Option<str> = .None
+    let llama_base_url: Option<str> = .Some("http://127.0.0.1:8080/v1")
+    if std.sys.Env.var("LLAMA_BASE_URL") is .Some(v) && !v.trim().is_empty() {
+        let checked: Result<(str, bool), euler_ai.Error> = try euler_ai.normalize_base_url(v, false, true)
+        match move checked {
+            .Ok((u, _)) => llama_base_url = .Some(move u),
+            .Err(e) => { llama_base_url = .None; llama_base_err = .Some(move e.message) },
+        }
+    }
+    let ollama_base_err: Option<str> = .None
+    let ollama_base_url: Option<str> = .Some("http://127.0.0.1:11434/v1")
+    if std.sys.Env.var("OLLAMA_HOST") is .Some(v) && !v.trim().is_empty() {
+        let checked: Result<(str, bool), euler_ai.Error> = try euler_ai.normalize_base_url(v, true, true)
+        match move checked {
+            .Ok((u, _)) => ollama_base_url = .Some(move u),
+            .Err(e) => { ollama_base_url = .None; ollama_base_err = .Some(move e.message) },
+        }
+    }
+    ProviderAuth {
+        live: true,
+        chat_status: chat_session_status(),
+        keys,
+        custom_base_err,
+        llama_base_err,
+        ollama_base_err,
+        custom_base_url,
+        llama_base_url,
+        ollama_base_url,
+        default_model,
+    }
+}
+
+priv fn endpoint_for_model(auth: ProviderAuth, canonical_model: str) -> Option<str> {
+    if !auth.live { return .None }
+    let pair = std.text.split_once(canonical_model, "/") catch { std.NotFound {} => return .None }
+    match pair.before {
+        "openai-compatible" => auth.custom_base_url.clone(),
+        "llama.cpp" => auth.llama_base_url.clone(),
+        "ollama" => auth.ollama_base_url.clone(),
+        _ => .None,
+    }
+}
+
+priv fn check_pinned_endpoint(auth: ProviderAuth, profile: Profile) fails { jsonrpc.RpcError } {
+    if !auth.live { return }
+    let pair = std.text.split_once(profile.model, "/") catch { std.NotFound {} => return }
+    let .Some(info) = euler_ai.provider_info(pair.before) else { return }
+    if !info.local { return }
+    let current = endpoint_for_model(auth, profile.model)
+    let .Some(pinned) = profile.endpoint else {
+        fail invalid("local or custom provider journal is missing a pinned endpoint; start a new session")
+    }
+    if current != .Some(pinned.clone()) {
+        fail invalid("provider endpoint changed; resume with the original endpoint or start a new session")
+    }
+}
+
+priv fn check_provider_auth(auth: ProviderAuth, canonical_model: str) -> Option<str> {
+    if !auth.live { return .None }
+    let pair = std.text.split_once(canonical_model, "/") catch {
+        std.NotFound {} => return .Some("missing provider prefix in model"),
+    }
+    let .Some(info) = euler_ai.provider_info(pair.before) else {
+        return .Some("unsupported provider '${pair.before}'")
+    }
+    if info.id == "openai" {
+        return match auth.chat_status {
+            .Present => .None,
+            .Inaccessible => .Some(CHAT_PERMS_ERROR.clone()),
+            .Absent => if has_key_name(auth.keys, "OPENAI_API_KEY") { .None } else { .Some(LOGIN_REQUIRED.clone()) },
+        }
+    }
+    if info.id == "openai-compatible" {
+        return auth.custom_base_err.clone()
+    }
+    if info.id == "llama.cpp" {
+        return auth.llama_base_err.clone()
+    }
+    if info.id == "ollama" {
+        return auth.ollama_base_err.clone()
+    }
+    if info.require_key {
+        if has_key_name(auth.keys, info.api_key_env) || has_key_name(auth.keys, info.alt_key_env) {
+            return .None
+        }
+        if !info.alt_key_env.is_empty() {
+            return .Some("Provider ${info.id} requires ${info.api_key_env} (or ${info.alt_key_env})")
+        }
+        return .Some("Provider ${info.id} requires ${info.api_key_env}")
+    }
+    .None
+}
+
+priv fn resolve_default_model(program: str, allow_chat_oauth: bool = true) -> str needs { std.sys.Env, std.sys.Fs } {
+    if program != SELF { return euler_ai.MODEL }
+    if std.sys.Env.var("EULER_MODEL") is .Some(m) {
+        return m.trim().clone()
+    }
+    if (allow_chat_oauth && chat_session_status() != .Absent) || euler_ai.api_token("OPENAI_API_KEY").is_some() {
+        return euler_ai.MODEL
+    }
+    for pid in euler_ai.PROVIDER_IDS {
+        if pid == "openai" { continue }
+        let .Some(info) = euler_ai.provider_info(pid) else { continue }
+        if info.local || info.default_model.is_empty() { continue }
+        let has_key = (!info.api_key_env.is_empty() && euler_ai.api_token(info.api_key_env).is_some()) ||
+            (!info.alt_key_env.is_empty() && euler_ai.api_token(info.alt_key_env).is_some())
+        if has_key { return "${info.id}/${info.default_model}" }
+    }
+    euler_ai.MODEL
+}
+
+priv fn interactive_ready() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let auth = inspect_provider_auth(SELF)
+    let canonical = euler_ai.selected_model(auth.default_model, euler_ai.THINKING) catch { euler_ai.Error { .. } => return false }
+    check_provider_auth(auth, canonical).is_none()
+}
+
+priv fn list_providers() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let auth = inspect_provider_auth(SELF)
+    std.sys.Stdio.write_out("Provider           Protocol            Auth / Endpoint                          Status\n")?
+    for pid in euler_ai.PROVIDER_IDS {
+        let .Some(info) = euler_ai.provider_info(pid) else { continue }
+        let status = if info.id == "openai" {
+            match auth.chat_status {
+                .Present => "ready (ChatGPT)",
+                .Inaccessible => "error (check chatgpt file)",
+                .Absent => if has_key_name(auth.keys, "OPENAI_API_KEY") { "ready (API key)" } else { "not set" },
+            }
+        } else if info.id == "openai-compatible" {
+            if auth.custom_base_err.is_none() { "ready (custom URL)" }
+            else if std.sys.Env.var("EULER_BASE_URL") is .Some(v) && !v.trim().is_empty() { "invalid EULER_BASE_URL" }
+            else { "set EULER_BASE_URL" }
+        } else if info.id == "llama.cpp" {
+            if auth.llama_base_err.is_none() { "local" } else { "invalid LLAMA_BASE_URL" }
+        } else if info.id == "ollama" {
+            if auth.ollama_base_err.is_none() { "local" } else { "invalid OLLAMA_HOST" }
+        } else if has_key_name(auth.keys, info.api_key_env) || has_key_name(auth.keys, info.alt_key_env) {
+            "ready"
+        } else {
+            "not set"
+        }
+        let auth_col = if info.id == "openai" {
+            "euler login / OPENAI_API_KEY"
+        } else if info.id == "llama.cpp" {
+            "LLAMA_BASE_URL (default :8080)"
+        } else if info.id == "ollama" {
+            "OLLAMA_HOST (default :11434)"
+        } else if info.id == "openai-compatible" {
+            "EULER_BASE_URL (+ EULER_API_KEY)"
+        } else if !info.alt_key_env.is_empty() {
+            "${info.api_key_env} | ${info.alt_key_env}"
+        } else {
+            info.api_key_env.clone()
+        }
+        let proto = euler_ai.wire_api_name(info.api)
+        std.sys.Stdio.write_out("${pad_col(info.id, 18)} ${pad_col(proto, 19)} ${pad_col(auth_col, 40)} $status\n")?
+    }
+    std.sys.Stdio.write_out("\nSelect a model with -m PROVIDER/MODEL (or set EULER_MODEL). Discover models with: euler models PROVIDER\n")?
+    0
+}
+
+priv fn pad_col(text: str, width: u64) -> str {
+    if text.len() >= width { return text.clone() }
+    "$text${std.text.repeat(" ", width - text.len())}"
+}

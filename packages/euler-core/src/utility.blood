@@ -1,0 +1,112 @@
+namespace euler_core
+
+@derive(Copy, std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct Scenario { probability_bp: i64, payoff: i64, positive_bp: Option<i64> = .None }
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct Assumptions {
+    target: str, refs: Vec<u64>, identified: bool, rationale: str,
+    ship_cost: Option<i64> = .None, states: Vec<Scenario> = [], experiment_cost: Option<i64> = .None,
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Utility { hold: f64 = 0.0, ship: f64, experiment: Option<f64> = .None, evsi: Option<f64> = .None }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Receipt {
+    model: str = "binary-utility-v1", journal_sha256: str, outcome: u64,
+    assumptions: Assumptions, action: str, utility: Option<Utility>,
+}
+
+priv fn fingerprint(log: Ledger) -> str {
+    let digest = std.crypto.Sha256.new()
+    for e in log.entries {
+        digest.update(std.json.encode(e))
+        digest.update("\n")
+    }
+    std.enc.hex_32(digest.finish())
+}
+
+// A basis point for state mass and one for likelihood. Bound money before
+// multiplying: 2 * 10^7 * 10^8 fits i64 and is exact before display conversion.
+priv const BP: i64 = 10000
+priv const MAX_PAYOFF: i64 = 10_000_000
+
+priv fn choose(a: Assumptions) -> (str, Option<Utility>) fails { jsonrpc.RpcError } {
+    if !a.identified {
+        if !a.states.is_empty() || a.ship_cost.is_some() || a.experiment_cost.is_some() {
+            fail invalid("omit states and costs for an unidentified effect")
+        }
+        return ("abstain", .None)
+    }
+    let .Some(cost) = a.ship_cost else { fail invalid("include ship_cost for an identified effect") }
+    let price = a.experiment_cost ?? 0
+    if cost < 0 || cost > MAX_PAYOFF || price < 0 || price > MAX_PAYOFF {
+        fail invalid("costs must be between 0 and $MAX_PAYOFF")
+    }
+    let mass: i64 = 0
+    let ship: i64 = 0
+    let positive: i64 = 0
+    for s in a.states {
+        let p = s.probability_bp
+        let q = s.positive_bp ?? 0
+        if p <= 0 || p > BP - mass || s.payoff < -MAX_PAYOFF || s.payoff > MAX_PAYOFF {
+            fail invalid("expected positive state mass within 10000 bp and payoff within +/-$MAX_PAYOFF")
+        }
+        if q < 0 || q > BP || s.positive_bp.is_some() != a.experiment_cost.is_some() {
+            fail invalid("provide positive_bp (0..10000) in every state exactly when pricing an experiment")
+        }
+        mass += p
+        let value = p * (s.payoff - cost)
+        ship += value * BP
+        positive += value * q
+    }
+    if mass != BP { fail invalid("state probabilities must total 10000 bp") }
+    let scale = BP * BP
+    let u = Utility { ship: ship.to_f64() / scale.to_f64() }
+    let action = if ship > 0 { "ship" } else { "hold" }
+    if a.experiment_cost.is_some() {
+        // Choose separately after each signal. Joint values avoid dividing by
+        // the probability of an impossible observation. Hold is the zero baseline.
+        let informed = std.num.max(0i64, positive) + std.num.max(0i64, ship - positive)
+        let best = std.num.max(0i64, ship)
+        let net = informed - price * scale
+        u.evsi = .Some((informed - best).to_f64() / scale.to_f64())
+        u.experiment = .Some(net.to_f64() / scale.to_f64())
+        if net > best { action = "experiment" }
+    }
+    (action, .Some(u))
+}
+
+priv fn evaluate(log: Ledger, move a: Assumptions) -> Receipt fails { jsonrpc.RpcError } {
+    if log.slots.is_empty() || log.slots[0].finished == 0 { fail invalid("evaluation needs a completed run") }
+    if a.target.trim().is_empty() || a.rationale.trim().is_empty() || a.target.len() + a.rationale.len() > MAX_TEXT {
+        fail invalid("provide a target and identification rationale within $MAX_TEXT bytes")
+    }
+    if a.refs.is_empty() { fail invalid("cite at least one terminal decision") }
+    let seen = Set.new<u64>()
+    for id in a.refs {
+        let .Decide(d) = log.entries[index(log, id)?].event else { fail invalid("not a decision: $id") }
+        if !d.terminal || !seen.insert(id) { fail invalid("expected distinct terminal decisions") }
+    }
+    let (action, utility) = choose(a)?
+    Receipt { journal_sha256: fingerprint(log), outcome: log.slots[0].finished, assumptions: move a, action, utility }
+}
+
+priv fn evaluate_file(path: str, policy_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, jsonrpc.RpcError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(policy_path, MAX_FRAME)?
+    let assumptions = std.json.decode_bytes<Assumptions>(bytes.view_of()) catch {
+        std.json.Bad { .. } => fail invalid("expected target, refs, identified, rationale and optional states and costs"),
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow, 0)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let log = restore(fd, path, false)?
+    let receipt = evaluate(log, move assumptions)?
+    std.sys.Stdio.write_out("${std.json.encode(receipt)}\n")?
+    0
+}

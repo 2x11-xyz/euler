@@ -1,0 +1,73 @@
+namespace euler_core
+
+priv fn budgeted(limit: u64) -> Ledger fails { jsonrpc.RpcError } {
+    let log = Ledger {}
+    let _ = append(mut log, .Submit(Plan {
+        key: "visit", goal: "compare", tasks: ["pool", "duplicates"], concurrency: 2, provider: .Some(live_profile(limit)),
+    }))?
+    let _ = dispatch(mut log, .Some(Shared { evidence: "visits" }))?
+    log
+}
+
+priv fn settle(mut log: Ledger, call: u64, attempt: u64, move refs: Vec<u64>) -> u64 fails { jsonrpc.RpcError } {
+    record(mut log, decide(call, move refs), .Some(euler_ai.Trace { attempt: .Some(attempt) }))?
+}
+
+test "replay binds the latest attempt to its own call and preserves settled workers" {
+    let log = budgeted(4)?
+    assert recovery_ready(log, false)?
+    assert (try settle(mut log, 3, 3, [2])).is_err()
+    let first = append(mut log, .Attempt { call_id: 3 })?
+    let lost = append(mut log, .Attempt { call_id: 4 })?
+    assert (try settle(mut log, 3, lost, [2])).is_err()
+    let outcome = settle(mut log, 3, first, [2])?
+    let restored = Ledger {}
+    for e in log.entries { replay(mut restored, std.json.encode(e))? }
+    assert (try recovery_ready(restored, false)).is_err()
+    assert recovery_ready(restored, true)?
+    assert dispatch(mut restored, .None)?.pending == [4u64]
+    assert (try append(mut restored, .Attempt { call_id: 3 })).is_err()
+    let retry = append(mut restored, .Attempt { call_id: 4 })?
+    assert (try settle(mut restored, 4, lost, [2])).is_err()
+    let other = settle(mut restored, 4, retry, [2])?
+    let parent = dispatch(mut restored, .None)?.pending[0]
+    assert recovery_ready(restored, false)?
+    let last = append(mut restored, .Attempt { call_id: parent })?
+    assert (try append(mut restored, .Attempt { call_id: parent })).is_err()
+    let done = settle(mut restored, parent, last, [outcome, other])?
+    let audit = Ledger {}
+    for e in restored.entries { replay(mut audit, std.json.encode(e))? }
+    assert audit.attempts == 4 && audit.slots[0].finished == done
+}
+
+test "repeated crashes cannot refund an attempt or starve synthesis on recovery" {
+    assert (try budgeted(2)).is_err()
+    assert (try budgeted(MAX_ENTRIES)).is_err()
+    let log = budgeted(4)?
+    assert (try append(mut log, .BudgetExhausted)).is_err()
+    let _ = append(mut log, .Attempt { call_id: 3 })?
+    assert recovery_ready(log, true)?
+    let _ = append(mut log, .Attempt { call_id: 3 })?
+    assert !recovery_ready(log, true)?
+    let _ = append(mut log, .BudgetExhausted)?
+    let restored = Ledger {}
+    for e in log.entries { replay(mut restored, std.json.encode(e))? }
+    assert exhausted(restored) && restored.attempts == 2
+    assert (try recovery_ready(restored, true)).is_err()
+    assert (try append(mut restored, .Attempt { call_id: 4 })).is_err()
+}
+
+test "unbudgeted journals and mismatched provider instructions cannot trigger a launch" {
+    let manual = started()?
+    assert (try recovery_ready(manual, true)).is_err()
+    for legacy in [true, false] {
+        let log = Ledger {}
+        let profile = live_profile(3)
+        if legacy { profile.max_attempts = .None } else { profile.system = "changed instructions" }
+        let _ = append(mut log, .Submit(Plan {
+            key: "k", goal: "compare", tasks: ["pool"], concurrency: 1, provider: .Some(profile),
+        }))?
+        let _ = append(mut log, .Share(Shared { evidence: "counts" }))?
+        assert (try recovery_ready(log, true)).is_err()
+    }
+}

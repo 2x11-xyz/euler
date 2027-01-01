@@ -1,0 +1,118 @@
+namespace euler_ai
+
+/// A caller may route output to a file, an event handler or memory instead of a terminal.
+pub service Output {
+    fn write(bytes: [u8]) fails { std.sys.IoError }
+}
+
+pub layer Stdout: Output needs { std.sys.Stdio } {
+    fn write(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_out(bytes)? }
+}
+
+pub struct TextRequest {
+    input: str,
+    model: str,
+    instructions: str = "",
+    thinking: str = "low",
+    max_output_tokens: u64 = 4096,
+}
+
+/// Emits newline-delimited text deltas, then usage only on successful completion.
+/// The caller supplies credentials; this never consults a ChatGPT session or starts a worker.
+pub fn generate(move request: TextRequest, move token: str, alt_auth: bool = false,
+    override_origin: str = "", move override_cfg: Option<http.StreamConfig> = .None)
+    needs { std.sys.Env, Output, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
+    fails { std.sys.IoError, Error } {
+    let canonical = selected_model(request.model, request.thinking, true)?
+    let (provider_id, model_id) = split_canonical_model(canonical)?
+    let .Some(info) = provider_info(provider_id) else { fail invalid("unsupported provider") }
+    if request.input.trim().is_empty() { fail invalid("missing text input") }
+    if request.max_output_tokens < 16 || request.max_output_tokens > 16384 {
+        fail invalid("max_output_tokens must be between 16 and 16384")
+    }
+    let (url, cfg) = if !override_origin.is_empty() {
+        let path = match info.api {
+            .OpenAiResponses => "/v1/responses",
+            .OpenAiCompletions => "/v1/chat/completions",
+            .AnthropicMessages => "/v1/messages",
+            .GoogleGemini => "/v1beta/models/$model_id:streamGenerateContent?alt=sse",
+        }
+        ("$override_origin$path", override_cfg ?? .{})
+    } else {
+        provider_endpoint(info, model_id)?
+    }
+    let body = if info.api == .OpenAiResponses {
+        text_body(request, model_id)
+    } else {
+        let wp = WirePrompt {
+            prompt: request.input,
+            instructions: request.instructions,
+            model_id: model_id.clone(),
+            thinking: request.thinking,
+            coding: false,
+            max_output_tokens: .Some(request.max_output_tokens),
+        }
+        build_worker_body(info, wp) catch {
+            std.json.Bad { .. } => fail invalid("failed to encode stream request"),
+            _ => ?,
+        }
+    }
+    let spec = TransmitSpec {
+        info, url, token, alt_auth, body, model_id, session: "", text_mode: true,
+    }
+    let code = transmit_provider(spec, move cfg)?
+    if code == 41 || code == 47 { fail invalid("provider API authorization failed") }
+    if code == 42 { fail invalid("provider API usage limit reached") }
+    if code == 43 || code == 49 { fail invalid("provider API request failed") }
+    if code == 44 { fail invalid("invalid or incomplete provider text stream") }
+    if code != 0 { fail invalid("provider API connection failed") }
+}
+
+priv fn text_body(request: TextRequest, model: str) -> str {
+    let body = "{\"model\":${std.json.encode(model)},\"store\":false,\"stream\":true,"
+    body.push("\"reasoning\":{\"effort\":${std.json.encode(request.thinking)}},")
+    body.push("\"instructions\":${std.json.encode(request.instructions)},\"input\":${std.json.encode(request.input)},")
+    body.push("\"max_output_tokens\":${request.max_output_tokens}}")
+    body
+}
+
+priv struct TextStream { stream: Stream, emitted: str = "" }
+
+priv fn text_event(mut state: TextStream, line: [u8]) needs { Output } fails { std.sys.IoError, Error } {
+    if state.stream.settled {
+        receive(mut state.stream, line)?
+        return
+    }
+    let event = decode_event(line)?
+    if event.kind != "response.output_text.delta" {
+        receive_event(mut state.stream, move event)?
+        return
+    }
+    let matched = false
+    if event.item_id is .Some(id) && state.stream.started is .Some(item) {
+        matched = !id.trim().is_empty() && id == output_id(item) && event.output_index == .Some(state.stream.output.len())
+    }
+    let delta = move event.delta
+    event.delta = .None
+    receive_event(mut state.stream, move event)?
+    if !matched { fail invalid("unexpected text delta target") }
+    if state.stream.started is .Some(item) && item is .Message { role, phase, .. } {
+        if role != "assistant" { fail invalid("unexpected text delta role") }
+        if phase is .Some(stage) {
+            if stage == "commentary" { return }
+            if stage != "final_answer" { fail invalid("unexpected message phase") }
+        }
+    } else { fail invalid("expected active assistant message") }
+    let .Some(text) = move delta else { fail invalid("missing text delta") }
+    if text.is_empty() { return }
+    if text.len() > MAX_FRAME - state.emitted.len() { fail stop_error("output_limit", "text output too large") }
+    state.emitted.push(text)
+    Output.write("{\"delta\":${std.json.encode(text)}}\n")?
+}
+
+priv fn text_finish(move state: TextStream) needs { Output } fails { std.sys.IoError, Error } {
+    let (text, trace) = final_text(move state.stream)?
+    if text != state.emitted { fail invalid("streamed text differs from final answer") }
+    let .Some(usage) = move trace.usage else { fail invalid("missing response usage") }
+    Output.write("{\"usage\":${std.json.encode(usage)}}\n")?
+}

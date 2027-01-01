@@ -133,7 +133,7 @@ Build Euler, run `./euler login`, and configure an [Agent Client Protocol](https
 
 Open a trusted project and start a new chat. The adapter launches the adjacent checkout's `./euler` binary, stores chats under `~/.local/share/euler/runs/acp`, allows up to 4 open sessions at once, and supports `session/list`, `session/load`, and `session/close`.
 
-- **Model and thinking:** Choose both before the first prompt. The list comes from `./euler models` (if unavailable, the native default stays selectable). Follow-ups keep both; start a new thread to change them.
+- **Model and thinking:** Choose both before the first prompt. With `EULER_MODEL=PROVIDER/MODEL`, the editor queries only `./euler models PROVIDER`; otherwise it uses `./euler models`. If discovery fails, the native default stays selectable. Follow-ups keep both; start a new thread to change them.
 - **Files and commands:** Euler works on saved files, not editor buffers. Tool cards show edits and commands. Commands run as you without a sandbox. Text and resource links are references, not permission to fetch remote URLs.
 - **Thread history:** Reopen completed, closed chats from the original project to replay messages and tool cards without calling the model, rerunning commands, or renewing permissions. "Why #N" shows the recorded reason for journal event `N`.
 - **Research view:** Send `/decisions NAME.jsonl` in Zed for a local view of delegation, worker findings, rejected alternatives, reasons, and evidence IDs from a verified, completed journal in the project root (no model or MCP calls; not added to coding history). Limits: 4 MiB journal and 64 KiB report; use `/path/to/euler verify JOURNAL` for larger runs.

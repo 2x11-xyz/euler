@@ -1,0 +1,55 @@
+namespace euler_core
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct StreamInput {
+    input: str,
+    instructions: str = "",
+    @std.Json(raw)
+    model: str = "",
+    thinking: str = "low",
+    max_output_tokens: u64 = 4096,
+}
+
+// One process owns the connection. Terminating it cancels even a silent stream.
+pub fn stream_text(override_origin: str = "", move override_cfg: Option<http.StreamConfig> = .None) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
+    fails { std.sys.IoError, jsonrpc.RpcError } {
+    let data = std.sys.Stdio.read_all_bytes(MAX_FRAME) catch {
+        std.sys.IoError { kind: .Invalid, .. } => fail invalid("request exceeds 1 MiB"),
+        _ => ?,
+    }
+    let request = std.json.decode_bytes<StreamInput>(data.view_of()) catch {
+        std.json.Bad { .. } => {
+            let has_any_key = false
+            for name in euler_ai.PROVIDER_KEY_ENVS {
+                if euler_ai.api_token(name).is_some() { has_any_key = true }
+            }
+            if !has_any_key {
+                fail invalid("--stream requires OPENAI_API_KEY (or specify a configured provider model)")
+            }
+            fail invalid("expected one JSON text request on stdin")
+        },
+    }
+    let requested_model = from_ai(try euler_ai.decode_opt_model(request.model, resolve_default_model(SELF, false)))?
+    let canonical = from_ai(try euler_ai.selected_model(requested_model, request.thinking, true))?
+    let (provider_id, _) = from_ai(try euler_ai.split_canonical_model(canonical))?
+    let .Some(info) = euler_ai.provider_info(provider_id) else { fail invalid("unsupported provider") }
+    let (token, alt_auth) = if info.id == "openai" {
+        let .Some(key) = euler_ai.api_token("OPENAI_API_KEY") else { fail invalid("--stream requires OPENAI_API_KEY") }
+        (move key, false)
+    } else {
+        from_ai(try euler_ai.provider_token(info))?
+    }
+    let text = euler_ai.TextRequest {
+        input: move request.input, instructions: move request.instructions, model: move canonical,
+        thinking: move request.thinking, max_output_tokens: request.max_output_tokens,
+    }
+    provide { euler_ai.Stdout } {
+        euler_ai.generate(move text, move token, alt_auth, override_origin, move override_cfg) catch {
+            euler_ai.Error { message, .. } => fail invalid(move message),
+            _ => ?,
+        }
+    }
+    0
+}
