@@ -541,11 +541,12 @@ priv fn parse_completions_usage(obj: std.json.Cursor, provider_id: str) -> Parti
     PartialUsage { input, output, cached }
 }
 
-priv fn completions_event(mut s: CompletionsState, line: [u8]) needs { Output } fails { std.sys.IoError, Error } {
+priv fn completions_event(mut s: CompletionsState, line: [u8], failed: bool) needs { Output } fails { std.sys.IoError, Error } {
     try {
         let doc = wire_object(line)?
-        if has_provider_error(doc)? {
+        if failed || has_provider_error(doc)? {
             if s.text_mode { fail stop_error("provider_error", "provider returned a streaming error") }
+            s.has_terminal = true
             // Keep parsing terminal counters, but never accept this stream's answer.
             s.provider_err = .Some("provider returned a streaming error")
             clear_completions_payload(mut s)
@@ -583,7 +584,7 @@ priv fn completions_event(mut s: CompletionsState, line: [u8]) needs { Output } 
                 }
                 let terminated = !s.finish_reason.is_empty()
                 if choice.get_field("error")? is .Some(cerr) && !is_null_cursor(cerr) {
-                    if terminated || s.text_mode {
+                    if s.text_mode {
                         fail stop_error("provider_error", "provider returned a streaming choice error")
                     }
                     if s.provider_err.is_none() {
@@ -592,13 +593,19 @@ priv fn completions_event(mut s: CompletionsState, line: [u8]) needs { Output } 
                     }
                 }
                 let chunk_fr = opt_str(choice, "finish_reason")?
-                if chunk_fr is .Some(fr_peek) && !fr_peek.is_empty() {
-                    if terminated {
-                        if fr_peek == "error" {
-                            fail stop_error("provider_error", "provider returned a streaming error")
-                        }
-                        fail invalid("duplicate finish_reason in response")
-                    }
+                if chunk_fr == .Some("error") {
+                    if s.text_mode { fail stop_error("provider_error", "provider returned a streaming error") }
+                    s.provider_err = .Some("provider returned a streaming error")
+                    clear_completions_payload(mut s)
+                }
+                if s.provider_err.is_some() {
+                    // Error frames can arrive after finish_reason, with the only valid counters.
+                    s.has_terminal = true
+                    merge_completions_usage(mut s, chunk_usage)?
+                    return
+                }
+                if terminated && chunk_fr is .Some(fr) && !fr.is_empty() {
+                    fail invalid("duplicate finish_reason in response")
                 }
                 if has_non_empty_field(choice, "message")? {
                     if terminated || s.text_mode {
@@ -735,12 +742,7 @@ priv fn completions_event(mut s: CompletionsState, line: [u8]) needs { Output } 
                             s.rejected_err = .Some("unexpected tool call; tools are disabled")
                             clear_completions_payload(mut s)
                         }
-                    } else if fr == "error" {
-                        if s.text_mode { fail stop_error("provider_error", "provider returned a streaming error") }
-                        if s.provider_err.is_none() {
-                            s.provider_err = .Some("provider returned a streaming error")
-                            clear_completions_payload(mut s)
-                        }
+
                     } else if fr == "length" || (s.provider_id == "mistral" && fr == "model_length") { s.truncated = true }
                     else if fr == "content_filter" { s.refused = true }
                     else if fr != "stop" { fail invalid("unexpected chat completions finish_reason '$fr'") }
@@ -749,25 +751,28 @@ priv fn completions_event(mut s: CompletionsState, line: [u8]) needs { Output } 
                 }
             }
         }
-        if s.has_terminal && (chunk_usage.input.is_some() || chunk_usage.output.is_some() || chunk_usage.cached.is_some()) {
-            let input = merge_opt_u64(s.terminal_usage.input, chunk_usage.input)?
-            let output = merge_opt_u64(s.terminal_usage.output, chunk_usage.output)?
-            let cached = merge_opt_u64(s.terminal_usage.cached, chunk_usage.cached)?
-            if input is .Some(inp) && cached is .Some(n) && n > inp {
-                fail invalid("invalid provider usage")
-            }
-            s.terminal_usage = PartialUsage { input, output, cached }
-            if input is .Some(inp) && output is .Some(out) {
-                let details: Option<InputDetails> = if cached is .Some(n) {
-                    .Some(InputDetails { cached_tokens: .Some(n) })
-                } else { .None }
-                let u = Usage { input_tokens: inp, output_tokens: out, input_tokens_details: details }
-                update_terminal_usage(mut s.usage, u, s.text_mode)?
-            }
-        }
+        if s.has_terminal { merge_completions_usage(mut s, chunk_usage)? }
     } catch {
         std.json.Bad { .. } => fail stop_error("parse_error", "malformed chat completions event"),
         _ => ?,
+    }
+}
+
+priv fn merge_completions_usage(mut s: CompletionsState, chunk_usage: PartialUsage)
+    needs { Output } fails { std.sys.IoError, Error } {
+    let input = merge_opt_u64(s.terminal_usage.input, chunk_usage.input)?
+    let output = merge_opt_u64(s.terminal_usage.output, chunk_usage.output)?
+    let cached = merge_opt_u64(s.terminal_usage.cached, chunk_usage.cached)?
+    if input is .Some(inp) && cached is .Some(n) && n > inp {
+        fail invalid("invalid provider usage")
+    }
+    s.terminal_usage = PartialUsage { input, output, cached }
+    if input is .Some(inp) && output is .Some(out) {
+        let details: Option<InputDetails> = if cached is .Some(n) {
+            .Some(InputDetails { cached_tokens: .Some(n) })
+        } else { .None }
+        let u = Usage { input_tokens: inp, output_tokens: out, input_tokens_details: details }
+        update_terminal_usage(mut s.usage, u, s.text_mode)?
     }
 }
 
@@ -1283,12 +1288,11 @@ priv fn parse_gemini_usage(doc: std.json.Cursor) -> PartialGeminiUsage fails { s
     PartialGeminiUsage { prompt, candidates, thoughts, cached, total }
 }
 
-priv fn gemini_event(mut s: GeminiState, line: [u8]) needs { Output } fails { std.sys.IoError, Error } {
+priv fn gemini_event(mut s: GeminiState, line: [u8], failed: bool) needs { Output } fails { std.sys.IoError, Error } {
     try {
         let doc = wire_object(line)?
-        if has_provider_error(doc)? {
-            fail stop_error("provider_error", "Gemini returned a streaming error")
-        }
+        let errored = failed || has_provider_error(doc)?
+        if errored && s.text_mode { fail stop_error("provider_error", "Gemini returned a streaming error") }
         if opt_str(doc, "responseId")? is .Some(rid) && !rid.trim().is_empty() {
             if s.id.is_empty() {
                 check_response_id(rid)?
@@ -1423,44 +1427,49 @@ priv fn gemini_event(mut s: GeminiState, line: [u8]) needs { Output } fails { st
                 }
             }
         }
-        if s.has_terminal {
-            let prompt = merge_opt_u64(s.terminal_usage.prompt, chunk_usage.prompt)?
-            let candidates = merge_opt_u64(s.terminal_usage.candidates, chunk_usage.candidates)?
-            let thoughts = merge_opt_u64(s.terminal_usage.thoughts, chunk_usage.thoughts)?
-            let cached = merge_opt_u64(s.terminal_usage.cached, chunk_usage.cached)?
-            let total = merge_opt_u64(s.terminal_usage.total, chunk_usage.total)?
-            s.terminal_usage = PartialGeminiUsage { prompt, candidates, thoughts, cached, total }
-            let .Some(inp) = prompt else { return }
-            if cached is .Some(n) && n > inp { fail invalid("invalid provider usage") }
-            // Usage may be split across the finish chunk and trailing metadata. Never
-            // count visible tokens as all output while a thought count is outstanding.
-            if s.saw_content && candidates.is_none() { return }
-            if candidates.is_none() && thoughts.is_none() { return }
-            let output = (candidates ?? 0) + (thoughts ?? 0)
-            if total is .Some(all) {
-                if all < inp + output || all - inp > 1_000_000_000 { fail invalid("invalid provider usage") }
-                if all > inp + output {
-                    if thoughts.is_some() && candidates.is_some() { fail invalid("conflicting provider usage") }
-                    // Reconcile omitted thought counts only when the provider supplies
-                    // a total and a candidate count. Tool results aren't accepted here.
-                    if candidates.is_none() { return }
-                    output = all - inp
-                }
-            } else if s.saw_thought && thoughts.is_none() { return }
-            let details: Option<InputDetails> = if cached is .Some(n) {
-                .Some(InputDetails { cached_tokens: .Some(n) })
-            } else { .None }
-            let u = Usage { input_tokens: inp, output_tokens: output, input_tokens_details: details }
-            if !valid_usage(u) { fail invalid("invalid provider usage") }
-            update_terminal_usage(mut s.usage, u, s.text_mode)?
-        }
+        if errored { s.has_terminal = true }
+        if s.has_terminal { merge_gemini_usage(mut s, chunk_usage)? }
+        if errored { fail stop_error("provider_error", "Gemini returned a streaming error") }
     } catch {
         std.json.Bad { .. } => fail stop_error("parse_error", "malformed Gemini event"),
         _ => ?,
     }
 }
 
+priv fn merge_gemini_usage(mut s: GeminiState, chunk_usage: PartialGeminiUsage)
+    needs { Output } fails { std.sys.IoError, Error } {
+    let prompt = merge_opt_u64(s.terminal_usage.prompt, chunk_usage.prompt)?
+    let candidates = merge_opt_u64(s.terminal_usage.candidates, chunk_usage.candidates)?
+    let thoughts = merge_opt_u64(s.terminal_usage.thoughts, chunk_usage.thoughts)?
+    let cached = merge_opt_u64(s.terminal_usage.cached, chunk_usage.cached)?
+    let total = merge_opt_u64(s.terminal_usage.total, chunk_usage.total)?
+    s.terminal_usage = PartialGeminiUsage { prompt, candidates, thoughts, cached, total }
+    let output = (candidates ?? 0) + (thoughts ?? 0)
+    if total is .Some(all) && all < (prompt ?? 0) + output { fail invalid("invalid provider usage") }
+    let .Some(inp) = prompt else { return }
+    if cached is .Some(n) && n > inp { fail invalid("invalid provider usage") }
+    // A thought count alone is provisional, even when truncation erased all visible text.
+    // Wait for a candidate count or a total that explicitly confirms thought-only output.
+    if candidates.is_none() && (s.saw_content || thoughts.is_none() || total != .Some(inp + output)) { return }
+    if total is .Some(all) {
+        if s.saw_thought && all == inp + (candidates ?? 0) { fail invalid("missing Gemini thought tokens") }
+        if all - inp > 1_000_000_000 { fail invalid("invalid provider usage") }
+        if thoughts.is_some() && all != inp + output { fail invalid("conflicting provider usage") }
+        output = all - inp
+    } else if s.saw_thought && thoughts.is_none() { return }
+    let details: Option<InputDetails> = if cached is .Some(n) {
+        .Some(InputDetails { cached_tokens: .Some(n) })
+    } else { .None }
+    let u = Usage { input_tokens: inp, output_tokens: output, input_tokens_details: details }
+    update_terminal_usage(mut s.usage, u, s.text_mode)?
+}
+
 priv fn gemini_finish(move s: GeminiState) needs { Output } fails { std.sys.IoError, Error } {
+    let counters = s.terminal_usage
+    if counters.candidates.is_none() && counters.prompt is .Some(inp) && counters.thoughts is .Some(n) &&
+        counters.total is .Some(total) && total != inp + n {
+        fail invalid("incomplete Gemini billing counters")
+    }
     if s.framing_err is .Some(msg) { fail invalid(msg.clone()) }
     if !s.model_checked { fail invalid("missing Gemini modelVersion") }
     if s.finish_reason.is_empty() && !s.prompt_blocked {

@@ -209,7 +209,7 @@ pub fn cli(program: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, 
             let target = resolve_default_model(program)
             let task = ask_task("Euler · trusted projects only. Euler edits files and runs commands as you, without a sandbox.\nPrompts and file context go to your configured provider ($target).\nEnter a task, or press Enter to exit.\n> ")?
             if task.is_empty() { return 0 }
-            coding_prompt(CliTask { request: CodeRequest { prompt: move task, model: std.json.encode(target), ask }, explicit_model: true }, program, true)?
+            coding_prompt(CliTask { request: CodeRequest { prompt: move task, model: std.json.encode(target), ask } }, program, true)?
         } else if move prompt is .Some(task) {
             task.request.ask = ask_enabled()?
             let _ = command_timeout_ns()?

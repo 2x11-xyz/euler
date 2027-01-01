@@ -87,7 +87,7 @@ pub fn selected_model(model: str, thinking: str, allow_none: bool = false) -> st
     if provider == "openai" {
         valid_openai_slug(slug)?
     } else {
-        let allow_abs = provider == "llama.cpp" || provider == "ollama" || provider == "openai-compatible"
+        let allow_abs = is_local_provider(provider)
         valid_provider_slug(slug, allow_abs)?
     }
     if provider == "google" && thinking == "none" && is_gemini_pro_no_disable(slug) {

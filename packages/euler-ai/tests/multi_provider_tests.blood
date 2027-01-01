@@ -1,5 +1,15 @@
 namespace euler_ai
 
+test "a failed Responses snapshot retains only identity-validated usage and never settles" {
+    let stream = Stream {}
+    let body = "{\"status\":\"failed\",\"error\":{},\"output\":[],\"id\":\"r\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}"
+    let wrong = "{\"type\":\"response.failed\",\"response\":$body,\"model\":\"gpt-wrong\"}}"
+    assert (try receive(mut stream, wrong)).is_err() && stream.usage.is_none()
+    let event = "{\"type\":\"response.failed\",\"response\":$body,\"model\":\"$RESPONSE_MODEL\"}}"
+    assert (try receive(mut stream, event)).is_err() && !stream.settled
+    assert stream.usage is .Some(u) && u.input_tokens == 10 && u.output_tokens == 2
+}
+
 test "explicit Responses limits apply to both plain and history prompts" {
     let .Some(info) = provider_info("openai") else { assert false; return }
     for coding in [false, true] {
@@ -10,6 +20,9 @@ test "explicit Responses limits apply to both plain and history prompts" {
         }
         let body = build_worker_body(info, req)?
         assert std.json.Cursor.new(body).field("max_output_tokens")?.as_u64()? == 64
+        req.max_output_tokens = .Some(0)
+        let rejected: Option<str> = try build_worker_body(info, req)
+        assert rejected.is_none()
     }
 }
 

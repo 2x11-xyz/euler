@@ -379,17 +379,15 @@ priv fn receive_event(mut stream: Stream, move event: ResponseEvent) fails { Err
         if stream.sequence is .Some(last) && n <= last { fail invalid("out-of-order Responses event") }
         stream.sequence = .Some(n)
     }
-    if event.error != "null" || event.kind == "error" || event.kind == "response.failed" {
-        fail stop_error("provider_error", "provider did not complete the response; check account access and usage limits")
-    }
-    if event.kind == "response.incomplete" {
+    let failed = event.error != "null" || event.kind == "error" || event.kind == "response.failed"
+    if failed || event.kind == "response.incomplete" {
         let .Some(reply) = move event.response else {
             fail stop_error("provider_error", "provider did not complete the response; check account access and usage limits")
         }
-        if reply.error != "null" || reply.status != "incomplete" {
+        if (failed && reply.status != "failed") || (!failed && (reply.error != "null" || reply.status != "incomplete")) {
             fail stop_error("provider_error", "provider did not complete the response; check account access and usage limits")
         }
-        let local_provider = stream.provider == "llama.cpp" || stream.provider == "ollama" || stream.provider == "openai-compatible"
+        let local_provider = is_local_provider(stream.provider)
         if stream.provider == "openai" && reply.id.trim().is_empty() { fail invalid("invalid or incomplete response") }
         if !reply.model.trim().is_empty() {
             if stream.model.is_empty() {
@@ -409,6 +407,9 @@ priv fn receive_event(mut stream: Stream, move event: ResponseEvent) fails { Err
             let u = project_usage(raw_u)
             if !valid_usage(u) { fail invalid("invalid provider usage") }
             stream.usage = .Some(move u)
+        }
+        if failed {
+            fail stop_error("provider_error", "provider did not complete the response; check account access and usage limits")
         }
         let inc_reason = try {
             let cur = std.json.Cursor.new(reply.incomplete_details)
@@ -477,7 +478,7 @@ priv fn receive_event(mut stream: Stream, move event: ResponseEvent) fails { Err
         },
     }
     let .Some(reply) = move event.response else { fail invalid("missing response") }
-    let local_provider = stream.provider == "llama.cpp" || stream.provider == "ollama" || stream.provider == "openai-compatible"
+    let local_provider = is_local_provider(stream.provider)
     if (stream.provider == "openai" && reply.id.trim().is_empty()) || reply.error != "null" || reply.incomplete_details != "null" {
         fail invalid("invalid or incomplete response")
     }

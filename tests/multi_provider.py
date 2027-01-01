@@ -2031,6 +2031,22 @@ def test_conflicting_partial_usage(code_sys):
         assert branches == dict(g_pc1=2, g_pc2=2, m_pc1=2, m_pc2=2), branches
 
 
+def test_gemini_truncated_totals(code_sys):
+    def handler(req, _n):
+        thought = dict(content=dict(parts=[dict(text='reason', thought=True)]), finishReason='MAX_TOKENS')
+        return 200, 'text/event-stream', sse(
+            dict(modelVersion='gemini-2.5-flash', candidates=[thought], usageMetadata=first),
+            dict(usageMetadata=last))
+
+    partial = dict(promptTokenCount=20, thoughtsTokenCount=7)
+    with LocalServer(handler) as srv:
+        for total in (25, 33):
+            count = dict(totalTokenCount=total)
+            for first, last in [(partial, count), (count, partial), ({**partial, **count}, {})]:
+                result = _worker(srv, code_sys, 'google/gemini-2.5-flash', GEMINI, expected=44)
+                assert 'usage' not in result.stdout and 'response.completed' not in result.stdout
+
+
 def test_gemini_thought_totals(code_sys):
     def handler(req, _n):
         header = dict(responseId='thought-total', modelVersion='gemini-2.5-flash')
@@ -2457,6 +2473,15 @@ def test_choice_messages_and_errors(root, work, home, code_sys):
                      usage=dict(prompt_tokens=21, completion_tokens=9)),
                 '[DONE]',
             )
+        if m in ('choice-err-named', 'choice-err-empty', 'choice-err-after'):
+            end = dict(id='err', model=m, usage=dict(prompt_tokens=21, completion_tokens=9), error={})
+            if m == 'choice-err-empty':
+                return 200, 'text/event-stream', sse(end)
+            end['choices'] = [dict(index=0, delta={}, error={}, finish_reason='error')]
+            if m == 'choice-err-named':
+                return 200, 'text/event-stream', b'event: error\n' + sse(end)
+            first = dict(index=0, delta=dict(content=txt), finish_reason='stop')
+            return 200, 'text/event-stream', sse(dict(id='err', model=m, choices=[first]), end)
         if m == 'choice-err-envelope':
             return 200, 'text/event-stream', sse(
                 dict(id='env-1', model=m, error=dict(message='upstream failed'),
@@ -2479,6 +2504,9 @@ def test_choice_messages_and_errors(root, work, home, code_sys):
             ('choice-err-pre', 49, _usage(21, 9)),
             ('choice-err-post', 49, _usage(21, 9)),
             ('choice-err-fr-same', 49, _usage(21, 9)),
+            ('choice-err-named', 49, _usage(21, 9)),
+            ('choice-err-empty', 49, _usage(21, 9)),
+            ('choice-err-after', 49, _usage(21, 9)),
             ('choice-err-envelope', 49, _usage(21, 9)),
             ('choice-err-fr-trail', 49, _usage(21, 9)),
         ]:
@@ -2817,6 +2845,7 @@ if __name__ == '__main__':
         test_dual_usage_fields(code_sys)
         test_usage_across_completions_chunks(code_sys)
         test_conflicting_partial_usage(code_sys)
+        test_gemini_truncated_totals(code_sys)
         test_gemini_thought_totals(code_sys)
         test_gemini_complementary_usage(code_sys)
         test_anthropic_cache_and_counter_limits(code_sys)

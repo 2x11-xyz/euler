@@ -21,19 +21,29 @@ pub struct TransmitSpec {
     text_mode: bool,
 }
 
-priv fn read_events(mut stream: http.HttpStream, consume: str -> () fails E, allow_multiline: bool = false) -> u8
+@derive(Copy, Eq)
+priv enum EventMode { Raw, Text, Worker }
+
+priv fn read_events(mut stream: http.HttpStream, consume: (str, bool) -> () fails E, mode: EventMode = .Raw) -> u8
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError, E } {
     let parser = http.SseParser.new()
     let done = false
     while stream.next_sse(mut parser)? is .Some(event) {
-        if event.event == "error" { return 49 }
+        if event.event == "error" {
+            // Only translated workers may decode a named error to recover billing.
+            // Never forward its payload as Responses data or emit successful text.
+            if mode == .Worker && !done && !event.data.is_empty() && event.data.len() <= MAX_FRAME {
+                consume(event.data, true)?
+            }
+            return 49
+        }
         if done { return 44 }
         if event.data == "[DONE]" { done = true; continue }
         // Each wire event is one JSON value. On raw Responses forwarding, forbid CR/LF so
         // a data field can never forge another line; translated adapters validate JSON via wire_object().
         if event.data.len() > MAX_FRAME { return 44 }
-        if !allow_multiline && (event.data.contains("\n") || event.data.contains("\r")) { return 44 }
-        consume(event.data)?
+        if mode == .Raw && (event.data.contains("\n") || event.data.contains("\r")) { return 44 }
+        consume(event.data, false)?
     }
     // Fail closed if the stream disconnected mid-event before the terminating blank line.
     let tail = std.text.from_utf8_lossy(parser.line.view_of())
@@ -73,12 +83,12 @@ pub fn transmit(url: str, token: str, body: str, delivery: Delivery, move config
         if status != 200 { return http_failure_code(status) }
         if delivery is .Text(model) {
             let state = TextStream { stream: Stream { expected: model.clone() } }
-            let code = read_events(mut stream, { line => text_event(mut state, line)? })?
+            let code = read_events(mut stream, { line, _ => text_event(mut state, line)? })?
             if code != 0 { return code }
             text_finish(move state)?
             return 0
         }
-        read_events(mut stream, { line =>
+        read_events(mut stream, { line, _ =>
             Output.write(line)?
             Output.write("\n")?
         })?
@@ -149,35 +159,36 @@ pub fn transmit_provider(spec: TransmitSpec, move config: http.StreamConfig = .{
         defer http.HttpStream.close(move stream)
         let status = stream.status()
         if status != 200 { return http_failure_code(status) }
+        let mode = if spec.text_mode { EventMode.Text } else { EventMode.Worker }
         match spec.info.api {
             .OpenAiCompletions => {
                 let state = CompletionsState { provider_id: spec.info.id.clone(), expected_model: spec.model_id.clone(), text_mode: spec.text_mode }
-                let rc = read_events(mut stream, { line =>
-                    completions_event(mut state, line)?
+                let rc = read_events(mut stream, { line, failed =>
+                    completions_event(mut state, line, failed)?
                     observed_id = state.id.clone()
                     observed_model = state.model.clone()
                     if state.has_terminal && state.usage.is_some() { observed_usage = state.usage.clone() }
-                }, true)?
+                }, mode)?
                 if rc != 0 { rc } else { completions_finish(move state)?; 0u8 }
             },
             .AnthropicMessages => {
                 let state = AnthropicState { provider_id: spec.info.id.clone(), expected_model: spec.model_id.clone(), text_mode: spec.text_mode }
-                let rc = read_events(mut stream, { line =>
-                    anthropic_event(mut state, line)?
+                let rc = read_events(mut stream, { line, failed =>
+                    if !failed { anthropic_event(mut state, line)? }
                     observed_id = state.id.clone()
                     observed_model = state.model.clone()
                     if state.final_usage.is_some() { observed_usage = state.final_usage.clone() }
-                }, true)?
+                }, mode)?
                 if rc != 0 { rc } else { anthropic_finish(move state)?; 0u8 }
             },
             .GoogleGemini => {
                 let state = GeminiState { provider_id: spec.info.id.clone(), expected_model: spec.model_id.clone(), text_mode: spec.text_mode }
-                let rc = read_events(mut stream, { line =>
-                    gemini_event(mut state, line)?
+                let rc = read_events(mut stream, { line, failed =>
+                    gemini_event(mut state, line, failed)?
                     observed_id = state.id.clone()
                     observed_model = state.model.clone()
                     if state.has_terminal && state.usage.is_some() { observed_usage = state.usage.clone() }
-                }, true)?
+                }, mode)?
                 if rc != 0 { rc } else { gemini_finish(move state)?; 0u8 }
             },
             .OpenAiResponses => 0u8,
@@ -202,6 +213,7 @@ pub fn transmit_provider(spec: TransmitSpec, move config: http.StreamConfig = .{
 }
 
 pub fn build_worker_body(info: ProviderInfo, req: WirePrompt) -> str fails { std.json.Bad, Error } {
+    if req.max_output_tokens == .Some(0) { fail invalid("max_output_tokens must be positive") }
     match info.api {
         .OpenAiResponses => if req.coding {
             coding_response_body(req.prompt, req.instructions, req.model_id, req.thinking, req.max_output_tokens)?

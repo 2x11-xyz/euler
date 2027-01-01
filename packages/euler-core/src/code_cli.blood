@@ -185,7 +185,7 @@ priv struct CliTask {
     journal: str = "",
     json: bool = false,
     cont: bool = false,
-    explicit_model: bool = false,
+
 }
 
 priv fn is_subcommand(arg: str) -> bool {
@@ -224,7 +224,7 @@ priv fn coding_args(args: Vec<str>) -> Option<CliTask> {
                     let value = args[i + 1]
                     if value.is_empty() || value.starts_with("-") { return .None }
                     task.request.model = std.json.encode(value)
-                    task.explicit_model = true
+
                     saw_model = true
                     i += 2
                     continue
@@ -343,9 +343,7 @@ priv fn coding_prompt(move cli_task: CliTask, program: str, interactive: bool = 
         return resume(path, false, program, prompt, cli_task.json)?
     }
     let task = move cli_task.request
-    if !cli_task.explicit_model {
-        task.model = std.json.encode(resolve_default_model(program))
-    }
+
     if task.prompt.is_empty() {
         if std.sys.Stdio.is_tty(0) { fail invalid("provide a prompt argument or pipe one on stdin") }
         task.prompt = read_stdin_prompt()?
