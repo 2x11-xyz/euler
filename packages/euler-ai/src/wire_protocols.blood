@@ -1289,6 +1289,25 @@ priv fn parse_gemini_usage(doc: std.json.Cursor) -> PartialGeminiUsage fails { s
     PartialGeminiUsage { prompt, candidates, thoughts, cached, total }
 }
 
+// Error payloads never produce output. Their parts still tell us which token
+// counters must be present before the provider's accounting can be trusted.
+priv fn failed_parts(mut s: GeminiState, doc: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(raw) = doc.get_field("candidates")? else { return }
+    if is_null_cursor(raw) { return }
+    let candidates = raw
+    while candidates.next_elem()? is .Some(candidate) {
+        let .Some(content) = candidate.get_field("content")? else { continue }
+        if is_null_cursor(content) { continue }
+        let .Some(items) = content.get_field("parts")? else { continue }
+        if is_null_cursor(items) { continue }
+        let parts = items
+        while parts.next_elem()? is .Some(part) {
+            if opt_bool(part, "thought")? ?? false { s.saw_thought = true }
+            else { s.saw_content = true }
+        }
+    }
+}
+
 // Return provider failure only after accounting, so the transport snapshots the
 // latest validated usage before emitting an incomplete response.
 priv fn gemini_event(mut s: GeminiState, line: [u8], failed: bool) -> bool needs { Output } fails { std.sys.IoError, Error } {
@@ -1317,6 +1336,7 @@ priv fn gemini_event(mut s: GeminiState, line: [u8], failed: bool) -> bool needs
         }
         let chunk_usage = parse_gemini_usage(doc)?
         if errored {
+            failed_parts(mut s, doc) ?? return true
             s.has_terminal = true
             merge_gemini_usage(mut s, chunk_usage)?
             return true
