@@ -1,9 +1,12 @@
 """Private ACP journals. Only native, locked events are used for history."""
 from contextlib import ExitStack
 from datetime import datetime, timezone
+import errno
 import fcntl
+import grp
 import json
 import os
+import pwd
 from pathlib import Path
 import re
 import secrets
@@ -16,18 +19,47 @@ from euler import Session, _workspace
 _ID = re.compile(r'acp-[0-9a-f]{32}')
 
 
+def _has_extended_acl(path):
+    try:
+        attrs = os.listxattr(path, follow_symlinks=False)
+    except OSError as exc:
+        return exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP)
+    return 'system.posix_acl_access' in attrs or 'system.posix_acl_default' in attrs
+
+
+def _private_group(gid):
+    if gid != os.getgid():
+        return False
+    try:
+        user = pwd.getpwuid(os.getuid()).pw_name
+        group = grp.getgrgid(gid)
+    except KeyError:
+        return False
+    return (group.gr_name == user and
+            all(member == user for member in group.gr_mem) and
+            all(pw.pw_name == user for pw in pwd.getpwall() if pw.pw_gid == gid))
+
+
 def _runs():
-    # Older installations have 0755 runs directories. Keep ACP names private
-    # without changing permissions on any existing user directories.
+    # Older installations or Linux umask 0002 user-private-group setups can have
+    # 0755/0775 ancestor directories. Keep the ACP directory itself 0700 and reject
+    # world-writable, shared-group-writable, or POSIX-ACL-bearing ancestors.
     path = Path.home()
     for name in ('', '.local', 'share', 'euler', 'runs', 'acp'):
         path = path / name
         if name:
             path.mkdir(mode=0o700, exist_ok=True)
         info = path.lstat()
-        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or
-                info.st_mode & (0o077 if name == 'acp' else 0o022)):
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
             raise ValueError('Unsafe Euler history directory')
+        if name == 'acp':
+            if (info.st_mode & 0o077) or _has_extended_acl(path):
+                raise ValueError('Unsafe Euler history directory')
+        else:
+            if info.st_mode & 0o002:
+                raise ValueError('Unsafe Euler history directory')
+            if (info.st_mode & 0o020) and (_has_extended_acl(path) or not _private_group(info.st_gid)):
+                raise ValueError('Unsafe Euler history directory')
     return path
 
 

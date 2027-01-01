@@ -58,7 +58,7 @@ test "workspace edits bind the full source, reject overlaps and preserve executa
     }
 }
 
-test "workspace search and direct reads refuse aliases, hidden files and sensitive contents" {
+test "workspace search and direct reads refuse aliases, secret files and sensitive contents while allowing normal source" {
     provide { std.sys.SystemFs, std.os.Libc, Metadata } {
         let (pid, seed) = std.sys.Fs.temp_seed("workspace-read")
         let dir = "workspace-read-$pid-$seed"
@@ -70,23 +70,171 @@ test "workspace search and direct reads refuse aliases, hidden files and sensiti
         assert file_action(listing)? == "$dir/src/\n"
         let path = "$dir/src/code"
         std.sys.Fs.write(path, std.bytes.of_str("first\nsecond [x]\n"))?
+        // Normal project files and directories (including AUTHORS, tokenizer.json, auth/, oauth/, session.py, password.py, credentials.ts, docs/secrets.md) are allowed.
+        std.sys.Fs.write("$dir/auth.py", std.bytes.of_str("def login(): pass\n"))?
+        std.sys.Fs.write("$dir/session.py", std.bytes.of_str("def load(): pass\n"))?
+        std.sys.Fs.write("$dir/AUTHORS", std.bytes.of_str("Alice <alice@example.com>\n"))?
+        std.sys.Fs.write("$dir/tokenizer.json", std.bytes.of_str("{\"vocab\":[]}\n"))?
+        std.sys.Fs.write("$dir/.gitignore", std.bytes.of_str("target/\n"))?
+        std.sys.Fs.write("$dir/events.jsonl", std.bytes.of_str("{\"ok\":true}\n"))?
+        std.sys.Fs.create_dir_mode("$dir/src/oauth", 448)?
+        std.sys.Fs.create_dir_mode("$dir/src/auth", 448)?
+        std.sys.Fs.create_dir_mode("$dir/src/tokens", 448)?
+        std.sys.Fs.create_dir_mode("$dir/docs", 448)?
+        std.sys.Fs.write("$dir/src/oauth/client.py", std.bytes.of_str("OAUTH_DIR_OK = 1\n"))?
+        std.sys.Fs.write("$dir/src/oauth/Cargo.toml", std.bytes.of_str("[package]\nname = \"oauth\"\n"))?
+        std.sys.Fs.write("$dir/src/oauth/package.json", std.bytes.of_str("{\"name\":\"oauth\"}\n"))?
+        std.sys.Fs.write("$dir/src/auth/login.py", std.bytes.of_str("AUTH_DIR_OK = 1\n"))?
+        std.sys.Fs.write("$dir/src/tokens/lexer.rs", std.bytes.of_str("TOKEN_CODE_OK = 1;\n"))?
+        std.sys.Fs.write("$dir/src/tokens/production.json", std.bytes.of_str("{\"tok\":\"unmarked_synth_pw_123\"}\n"))?
+        std.sys.Fs.write("$dir/src/password.py", std.bytes.of_str("PASSWORD_CODE_OK = 1\n"))?
+        std.sys.Fs.write("$dir/src/credentials.ts", std.bytes.of_str("export const CRED_CODE_OK = 1;\n"))?
+        std.sys.Fs.write("$dir/docs/secrets.md", std.bytes.of_str("# Secrets doc OK\n"))?
+        assert file_action(Action { tool: "read", basis: "test", path: "$dir/auth.py" })?.contains("def login")
+        assert file_action(Action { tool: "read", basis: "test", path: "$dir/session.py" })?.contains("def load")
+        assert file_action(Action { tool: "read", basis: "test", path: "$dir/AUTHORS" })?.contains("Alice")
+        assert file_action(Action { tool: "read", basis: "test", path: "$dir/tokenizer.json" })?.contains("vocab")
+        assert file_action(Action { tool: "read", basis: "test", path: "$dir/.gitignore" })?.contains("target/")
+        assert file_action(Action { tool: "read", basis: "test", path: "$dir/events.jsonl" })?.contains("true")
+        assert file_action(Action { tool: "read", basis: "test", path: "$dir/src/oauth/client.py" })?.contains("OAUTH_DIR_OK")
+        assert file_action(Action { tool: "read", basis: "test", path: "$dir/src/oauth/Cargo.toml" })?.contains("name = \"oauth\"")
+        assert file_action(Action { tool: "read", basis: "test", path: "$dir/src/oauth/package.json" })?.contains("\"oauth\"")
+        assert file_action(Action { tool: "read", basis: "test", path: "$dir/src/auth/login.py" })?.contains("AUTH_DIR_OK")
+        assert file_action(Action { tool: "read", basis: "test", path: "$dir/src/tokens/lexer.rs" })?.contains("TOKEN_CODE_OK")
+        assert file_action(Action { tool: "search", basis: "test", path: "$dir/src/tokens", query: "unmarked_synth_pw_123" })?.contains("skipped")
+        assert file_action(Action { tool: "read", basis: "test", path: "$dir/src/password.py" })?.contains("PASSWORD_CODE_OK")
+        assert file_action(Action { tool: "read", basis: "test", path: "$dir/src/credentials.ts" })?.contains("CRED_CODE_OK")
+        assert file_action(Action { tool: "read", basis: "test", path: "$dir/docs/secrets.md" })?.contains("Secrets doc OK")
+        assert file_action(Action { tool: "search", basis: "test", path: dir.clone(), query: "OAUTH_DIR_OK" })?.contains("src/oauth/client.py")
+        assert file_action(Action { tool: "search", basis: "test", path: dir.clone(), query: "PASSWORD_CODE_OK" })?.contains("src/password.py")
+        assert file_action(Action { tool: "search", basis: "test", path: dir.clone(), query: "CRED_CODE_OK" })?.contains("src/credentials.ts")
+        let pw_edit = Action { tool: "edit", basis: "test", path: "$dir/src/password.py", before: "PASSWORD_CODE_OK = 1", after: "PASSWORD_CODE_OK = 2" }
+        let _ = file_action(pw_edit, file_version("$dir/src/password.py")?)?
+        assert std.sys.Fs.read_text("$dir/src/password.py")?.contains("PASSWORD_CODE_OK = 2")
+        let oauth_edit = Action { tool: "edit", basis: "test", path: "$dir/src/oauth/client.py", before: "OAUTH_DIR_OK = 1", after: "OAUTH_DIR_OK = 2" }
+        let _ = file_action(oauth_edit, file_version("$dir/src/oauth/client.py")?)?
+        assert std.sys.Fs.read_text("$dir/src/oauth/client.py")?.contains("OAUTH_DIR_OK = 2")
         std.sys.Fs.symlink("src", "$dir/alias")?
         std.sys.Fs.symlink("src/code", "$dir/copy")?
-        for leaf in [".hidden", "session.json", "trace.JSONL", "KEY.PEM", "linked"] {
+        std.sys.Fs.write("$dir/build.sh", std.bytes.of_str("#!/bin/sh\necho ok\n"))?
+        std.sys.Fs.write("$dir/registration.py", std.bytes.of_str("def register(): pass\n"))?
+        assert file_action(Action { tool: "read", basis: "test", path: "$dir/build.sh" })?.contains("echo ok")
+        assert file_action(Action { tool: "read", basis: "test", path: "$dir/registration.py" })?.contains("def register")
+        for leaf in [".hidden", ".env", "KEY.PEM", "id_rsa", "credentials", "tokens", "credentials.json", "credentials.jsonl", "credentials.csv", "application_default_credentials.json", "production.secrets", "database.secret", "secrets.tfvars", "credentials.local", "kubeconfig.prod", "prod.kubeconfig", "database.password", "registry.credentials", "github.token", "secrets.sh", "registration.json", "client_secret.json", "tokens.json", "tokens.jsonl", "session.json", "oauth.json", "auth.json", "password.txt", "api_key.txt", "apikey.json", "private_key.txt", "secrets.local.json", "kubeconfig.yaml", "kubeconfig.prod.yml", "linked"] {
             std.sys.Fs.write("$dir/$leaf", std.bytes.of_str("second [x]"))?
         }
         std.sys.Fs.link_os(std.path.OsPath.from_str("$dir/linked"), std.path.OsPath.from_str("$dir/twin"))?
         let scheme = "Bearer "
         std.sys.Fs.write("$dir/data", std.bytes.of_str("second [x]\n${scheme}example"))?
-        for leaf in ["alias/code", "copy", ".hidden", "session.json", "trace.JSONL", "KEY.PEM", "linked", "data", "src/../src/code", "src//code"] {
+        std.sys.Fs.create_dir_mode("$dir/sub", 448)?
+        std.sys.Fs.create_dir_mode("$dir/sub/secrets", 448)?
+        std.sys.Fs.create_dir_mode("$dir/sub/credentials", 448)?
+        std.sys.Fs.create_dir_mode("$dir/sub/prod-secrets", 448)?
+        std.sys.Fs.create_dir_mode("$dir/sub/aws-credentials", 448)?
+        std.sys.Fs.create_dir_mode("$dir/sub/api_keys", 448)?
+        std.sys.Fs.create_dir_mode("$dir/sub/apikeys", 448)?
+        std.sys.Fs.write("$dir/sub/secrets/production.json", std.bytes.of_str("{\"db\":\"unmarked_synth_pw_123\"}\n"))?
+        std.sys.Fs.write("$dir/sub/credentials/database.txt", std.bytes.of_str("unmarked_synth_pw_123\n"))?
+        std.sys.Fs.write("$dir/sub/prod-secrets/database.json", std.bytes.of_str("{\"db\":\"unmarked_synth_pw_123\"}\n"))?
+        std.sys.Fs.write("$dir/sub/aws-credentials/production.txt", std.bytes.of_str("unmarked_synth_pw_123\n"))?
+        std.sys.Fs.write("$dir/sub/api_keys/production.txt", std.bytes.of_str("unmarked_synth_pw_123\n"))?
+        std.sys.Fs.write("$dir/sub/apikeys/provider.json", std.bytes.of_str("{\"k\":\"unmarked_synth_pw_123\"}\n"))?
+        for leaf in ["alias/code", "copy", ".hidden", ".env", "KEY.PEM", "id_rsa", "credentials", "tokens", "credentials.json", "credentials.jsonl", "credentials.csv", "application_default_credentials.json", "production.secrets", "database.secret", "secrets.tfvars", "credentials.local", "kubeconfig.prod", "prod.kubeconfig", "database.password", "registry.credentials", "github.token", "secrets.sh", "registration.json", "src/tokens/production.json", "sub/secrets/production.json", "sub/credentials/database.txt", "sub/prod-secrets/database.json", "sub/aws-credentials/production.txt", "sub/api_keys/production.txt", "sub/apikeys/provider.json", "client_secret.json", "tokens.json", "tokens.jsonl", "session.json", "oauth.json", "auth.json", "password.txt", "api_key.txt", "apikey.json", "private_key.txt", "secrets.local.json", "kubeconfig.yaml", "kubeconfig.prod.yml", "linked", "data", "src/../src/code", "src//code"] {
             let version: Option<str> = try file_version("$dir/$leaf")
             let output: Option<str> = try file_action(Action { tool: "read", basis: "test", path: "$dir/$leaf" })
             assert version.is_none() && output.is_none()
         }
+        let pw_search = file_action(Action { tool: "search", basis: "test", path: dir.clone(), query: "unmarked_synth_pw_123" })?
+        assert pw_search.contains("skipped") && !pw_search.contains("unmarked_synth_pw_123")
+        // Isolated directories with excluded files/dirs disclose skipped entries without leaking names or contents,
+        // while ordinary .git directories do not add spurious skip notices.
+        std.sys.Fs.create_dir_mode("$dir/only_file", 448)?
+        std.sys.Fs.write("$dir/only_file/auth.yaml", std.bytes.of_str("secret_needle_1\n"))?
+        let s_file = file_action(Action { tool: "search", basis: "test", path: "$dir/only_file", query: "secret_needle_1" })?
+        assert s_file == "No matches (1 skipped)."
+        std.sys.Fs.create_dir_mode("$dir/only_dir", 448)?
+        std.sys.Fs.create_dir_mode("$dir/only_dir/secrets", 448)?
+        std.sys.Fs.write("$dir/only_dir/secrets/db.json", std.bytes.of_str("secret_needle_2\n"))?
+        let s_dir = file_action(Action { tool: "search", basis: "test", path: "$dir/only_dir", query: "secret_needle_2" })?
+        assert s_dir == "No matches (1 skipped)."
+        std.sys.Fs.create_dir_mode("$dir/only_dot", 448)?
+        std.sys.Fs.write("$dir/only_dot/.env", std.bytes.of_str("secret_needle_3\n"))?
+        let s_dot = file_action(Action { tool: "search", basis: "test", path: "$dir/only_dot", query: "secret_needle_3" })?
+        assert s_dot == "No matches (1 skipped)."
+        std.sys.Fs.create_dir_mode("$dir/only_git", 448)?
+        std.sys.Fs.create_dir_mode("$dir/only_git/.git", 448)?
+        std.sys.Fs.write("$dir/only_git/.git/HEAD", std.bytes.of_str("ref: refs/heads/main\n"))?
+        assert file_action(Action { tool: "search", basis: "test", path: "$dir/only_git" })? == "No visible files or directories."
+        assert file_action(Action { tool: "search", basis: "test", path: "$dir/only_git", query: "refs" })? == "No matches."
+        // PuTTY .ppk private keys and prefixed SSH private keys (id_rsa.ppk, deploy.ppk, id_ed25519_prod)
+        // must be blocked across read, search, and edit while .pub public keys stay accessible.
+        std.sys.Fs.create_dir_mode("$dir/only_ppk", 448)?
+        let ppk_hdr = "PuTTY-User-Key-File-"
+        let ppk_body = "${ppk_hdr}2: ssh-rsa\nEncryption: none\nPrivate-Lines: 1\nAAABBBCCC_SYNTH_PPK_KEY\n"
+        std.sys.Fs.write("$dir/only_ppk/id_rsa.ppk", std.bytes.of_str(ppk_body))?
+        std.sys.Fs.write("$dir/only_ppk/deploy.ppk", std.bytes.of_str(ppk_body))?
+        std.sys.Fs.write("$dir/only_ppk/id_ed25519_prod", std.bytes.of_str("SYNTH_SSH_PRIV_KEY\n"))?
+        std.sys.Fs.write("$dir/only_ppk/id_ed25519.pub", std.bytes.of_str("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5_PUBLIC\n"))?
+        for blocked in ["id_rsa.ppk", "deploy.ppk", "id_ed25519_prod"] {
+            let p = "$dir/only_ppk/$blocked"
+            let ver: Option<str> = try file_version(p)
+            let rd: Option<str> = try file_action(Action { tool: "read", basis: "test", path: p.clone() })
+            let ed: Option<str> = try file_action(Action { tool: "edit", basis: "test", path: p, before: "Encryption", after: "X" }, "missing")
+            assert ver.is_none() && rd.is_none() && ed.is_none()
+        }
+        assert file_action(Action { tool: "read", basis: "test", path: "$dir/only_ppk/id_ed25519.pub" })?.contains("PUBLIC")
+        let s_ppk = file_action(Action { tool: "search", basis: "test", path: "$dir/only_ppk", query: "SYNTH" })?
+        assert s_ppk == "No matches (3 skipped)." && !s_ppk.contains("SYNTH")
+        // Truncated/damaged Euler journal lines (generated from natively encoded Entry records) must be excluded
+        // from read and search while ordinary analytics JSONL stays readable.
+        std.sys.Fs.create_dir_mode("$dir/only_damaged_j", 448)?
+        let enc_code = std.json.encode(Entry { id: 1, event: .Code(.Begin {
+            key: "k", root: "1:2:/w", prompt: "PRIVATE_TRUNC_PROMPT",
+            profile: coding_profile(RESPONSE_MODEL, THINKING, .None, "", true)?, work: .None, autonomous: .Some(true),
+        }) })
+        let enc_sub = std.json.encode(Entry { id: 1, event: .Submit(Plan {
+            key: "k", goal: "PRIVATE_TRUNC_GOAL", tasks: ["t"], concurrency: 1,
+        }) })
+        let enc_cls = std.json.encode(Entry { id: 1, event: .Classify(Classification {
+            model: "openai/gpt-6-luna", state: std.json.decode<std.json.Value>("{\"secret\":\"PRIVATE_TRUNC_CLS\"}")?,
+            questions: [Question { name: "q", kind: "boolean", instructions: "check" }],
+        }) })
+        std.sys.Fs.write("$dir/only_damaged_j/partial_code.jsonl", std.bytes.of_str(enc_code[..enc_code.len() - 12]))?
+        std.sys.Fs.write("$dir/only_damaged_j/partial_sub.jsonl", std.bytes.of_str(enc_sub[..enc_sub.len() - 12]))?
+        std.sys.Fs.write("$dir/only_damaged_j/partial_cls.jsonl", std.bytes.of_str(enc_cls[..enc_cls.len() - 12]))?
+        // Schema-incompatible Euler journals (non-canonical key order / extra fields / escaped field names) must also be excluded.
+        std.sys.Fs.write("$dir/only_damaged_j/extra_code.jsonl",
+            std.bytes.of_str("{\"extra\":1,\"id\":1,\"event\":{\"Code\":{\"0\":{\"Begin\":{\"v2\":true,\"key\":\"k\",\"prompt\":\"PRIVATE_TRUNC_EXTRA\"}}}}}\n"))?
+        std.sys.Fs.write("$dir/only_damaged_j/escaped_code.jsonl",
+            std.bytes.of_str("{\"id\":1,\"\\u0065vent\":{\"Code\":{\"0\":{\"Begin\":{\"v2\":true,\"key\":\"k\",\"prompt\":\"PRIVATE_TRUNC_ESC\"}}}}}\n"))?
+        std.sys.Fs.write("$dir/only_damaged_j/ordinary.jsonl", std.bytes.of_str("{\"id\":1,\"event\":\"click\",\"ok\":true}\n"))?
+        std.sys.Fs.write("$dir/only_damaged_j/analytics_submit.jsonl", std.bytes.of_str("{\"id\":1,\"event\":{\"Submit\":{\"form\":\"checkout\"}}}\n"))?
+        std.sys.Fs.write("$dir/only_damaged_j/analytics_classify.jsonl", std.bytes.of_str("{\"id\":1,\"event\":{\"Classify\":{\"label\":\"spam\"}}}\n"))?
+        for bad_j in ["partial_code.jsonl", "partial_sub.jsonl", "partial_cls.jsonl", "extra_code.jsonl", "escaped_code.jsonl"] {
+            let rd_j: Option<str> = try file_action(Action { tool: "read", basis: "test", path: "$dir/only_damaged_j/$bad_j" })
+            assert rd_j.is_none()
+        }
+        assert file_action(Action { tool: "read", basis: "test", path: "$dir/only_damaged_j/ordinary.jsonl" })?.contains("click")
+        assert file_action(Action { tool: "read", basis: "test", path: "$dir/only_damaged_j/analytics_submit.jsonl" })?.contains("checkout")
+        assert file_action(Action { tool: "read", basis: "test", path: "$dir/only_damaged_j/analytics_classify.jsonl" })?.contains("spam")
+        let s_j = file_action(Action { tool: "search", basis: "test", path: "$dir/only_damaged_j", query: "PRIVATE_TRUNC" })?
+        assert s_j == "No matches (5 skipped)." && !s_j.contains("PRIVATE_TRUNC")
+        // Definitive publication refusals (including EBUSY=16, ENOSPC=28, EDQUOT=122) are distinguished from ambiguous EIO=5.
+        assert definitive_publish_refusal(.Denied) && definitive_publish_refusal(.NotPermitted) &&
+            definitive_publish_refusal(.Other { code: 16 }) && definitive_publish_refusal(.Other { code: 18 }) &&
+            definitive_publish_refusal(.Other { code: 28 }) && definitive_publish_refusal(.Other { code: 30 }) &&
+            definitive_publish_refusal(.Other { code: 95 }) && definitive_publish_refusal(.Other { code: 122 }) &&
+            !definitive_publish_refusal(.Other { code: 5 })
         let escaped = workspace_output(std.text.repeat("\u{1}", 5000))
         assert escaped.ends_with("[truncated]") && std.json.str_encoded_len(escaped) <= 24_576
         let search = Action { tool: "search", basis: "test", path: dir.clone(), query: "[x]" }
-        assert file_action(search)? == "$path:2:second [x]\n"
+        let hits = file_action(search)?
+        assert hits.contains("$path:2:second [x]\n") && hits.contains("skipped")
+        // Paged read via start_line and max_lines.
+        let multi = "$dir/src/lines.txt"
+        std.sys.Fs.write(multi, std.bytes.of_str("l1\nl2\nl3\nl4\nl5\n"))?
+        let slice = file_action(Action { tool: "read", basis: "test", path: multi.clone(), start_line: .Some(2), max_lines: .Some(2) })?
+        assert slice.starts_with("l2\nl3\n") && slice.contains("start_line=4")
         std.sys.Fs.write(path, std.bytes.of_str(std.text.repeat("€", 6000)))?
         let output = file_action(Action { tool: "read", basis: "test", path })?
         assert output.len() <= 16_384 && output.ends_with("€\n[truncated]")

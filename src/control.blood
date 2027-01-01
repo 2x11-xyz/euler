@@ -4,10 +4,13 @@ namespace euler
 priv struct Control {
     log: Ledger = Ledger {}, live_key: Option<str> = .None,
     classifier_keys: Vec<str> = [],
-    authenticated: bool = false, code_root: str = "", ask: bool = false,
+    auth_error: Option<str> = .None, code_root: str = "", ask: bool = false,
+    project_context: Option<str> = .None,
+    journal_id: Option<(u64, u64)> = .None,
     running: bool = false, failure: Option<str> = .None,
     // A coding response can settle before worker EOF or user cancellation.
     settled_usage: Option<Usage> = .None,
+    settled_response: bool = false,
 }
 
 @derive(Copy, std.Json)
@@ -81,7 +84,7 @@ priv fn control(mut c: Control, req: jsonrpc.RequestView) fails { jsonrpc.RpcErr
         if req.method_eq("classify") {
             submit_classifier(mut c.log, req.params_raw, c.classifier_keys)?
         } else {
-            if !c.authenticated { fail invalid(LOGIN_REQUIRED.clone()) }
+            if c.auth_error is .Some(msg) { fail invalid(msg.clone()) }
             c.log = new_live(key.clone(), req.decode_params<Spec>()?)?
         }
     } else {
@@ -97,7 +100,7 @@ priv fn control(mut c: Control, req: jsonrpc.RequestView) fails { jsonrpc.RpcErr
             let _ = append(mut c.log, .BudgetExhausted)?
             fail invalid("not enough attempts to finish the remaining calls and synthesis; no new work started")
         }
-        if !c.authenticated { fail invalid(LOGIN_REQUIRED.clone()) }
+        if c.auth_error is .Some(msg) { fail invalid(msg.clone()) }
     }
     c.failure = .None
     c.running = true

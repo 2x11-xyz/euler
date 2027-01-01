@@ -341,7 +341,9 @@ def conversation(root):
     report = sp.check_output([BIN, 'verify', journal], env=env)
     assert report.count(b'Follow-up:') == 1 and b'ignored paste' not in report
     replay = sp.check_output([FIXTURE, 'resume', journal], env=env, cwd=root / 'work')
-    assert json.loads(replay) == unsafe['answer'] and len((root / 'calls').read_bytes().splitlines()) == 2
+    assert replay.decode() == unsafe['answer'] + '\n' and len((root / 'calls').read_bytes().splitlines()) == 2
+    replay_json = sp.check_output([FIXTURE, 'resume', journal, '--json'], env=env, cwd=root / 'work')
+    assert json.loads(replay_json) == unsafe['answer']
 
 
 def no_task(root):
@@ -352,7 +354,7 @@ def no_task(root):
     with terminal(root, env, binary=BIN) as (p, fd):
         assert b'euler login' in read_until(fd, b'--help')
         assert p.wait(timeout=3) == 0
-    guide = sp.check_output([FIXTURE], env=env, cwd=root / 'work', input=b'Not a task\n', timeout=3)
+    guide = sp.check_output([FIXTURE], env=env, cwd=root / 'work', stdin=sp.DEVNULL, timeout=3)
     assert b'verify examples/visits.jsonl' in guide
     for data, code in [(b'  \n', 0), (b'\x04', 0), (b'x' * 4100 + b'\n', 1)]:
         with terminal(root, env) as (p, fd):
@@ -382,7 +384,7 @@ def automatic_cli(root):
     env = setup(root, EDIT, command)
     run = sp.run([FIXTURE, 'Fix addition'], cwd=root / 'work', env=env, stdin=sp.DEVNULL,
                  capture_output=True, check=True, timeout=5)
-    assert json.loads(run.stdout) == DONE['answer']
+    assert run.stdout.decode() == DONE['answer'] + '\n'
     assert run.stderr.index(b'edit: "Addition subtracts"') < run.stderr.index(b'run: "Verify fix"')
     assert b'approve' not in run.stderr and b'approval' not in run.stderr
     assert 'a+b' in (root / 'work/calc.py').read_text()

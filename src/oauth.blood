@@ -27,10 +27,37 @@ priv fn chat_dir() -> str needs { std.sys.Env } fails { jsonrpc.RpcError } {
     "$home/.local/share/euler/chatgpt"
 }
 
+priv const CHAT_PERMS_ERROR: str = "cannot load ChatGPT credentials at ~/.local/share/euler/chatgpt; check permissions (mode 0700 directory, private single-link mode 0600 files) or run euler login"
+
+@derive(Copy, Eq)
+priv enum ChatSession { Present, Absent, Inaccessible }
+
+priv fn check_chat_tokens(tokens: ChatTokens) fails { jsonrpc.RpcError } {
+    if !plan_allowed(tokens.scope) { fail invalid(OAUTH_CONSENT.clone()) }
+    if !valid_bearer(tokens.access_token) || !tokens.token_type.eq_ignore_ascii_case("Bearer") ||
+        tokens.refresh_token.trim().is_empty() {
+        fail invalid(OAUTH_LOGIN.clone())
+    }
+}
+
+priv fn chat_session_status() -> ChatSession needs { std.sys.Env, std.sys.Fs } {
+    let dir = chat_dir() catch { jsonrpc.RpcError { .. } => return .Absent }
+    let dst = std.sys.Fs.lstat(dir) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Absent,
+        std.sys.IoError { .. } => return .Inaccessible,
+    }
+    if !(dst.kind is .Dir) || (dst.mode & 63) != 0 { return .Inaccessible }
+    let account = read_account("$dir/session.json") catch {
+        std.sys.IoError { .. } | jsonrpc.RpcError { .. } => return .Inaccessible,
+    }
+    let .Some(acc) = move account else { return .Absent }
+    let .Some(tokens) = acc.tokens else { return .Inaccessible }
+    if (try check_chat_tokens(tokens)).is_err() { return .Inaccessible }
+    .Present
+}
+
 priv fn signed_in() -> bool needs { std.sys.Env, std.sys.Fs } {
-    let dir = chat_dir() ?? return false
-    let st = std.sys.Fs.lstat("$dir/session.json") ?? return false
-    st.kind is .File && (st.mode & 63) == 0
+    chat_session_status() == .Present
 }
 
 priv fn chat_lock(dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { std.sys.IoError, jsonrpc.RpcError } {
@@ -241,7 +268,7 @@ priv fn valid_bearer(token: str) -> bool {
     !token.is_empty()
 }
 
-priv fn exchange(account: ChatAccount, client: str, nonce: str, form: str) -> ChatAccount
+priv fn exchange(account: ChatAccount, client: str, nonce: str, form: str, fallback_refresh: str = "") -> ChatAccount
     needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jsonrpc.RpcError } {
     // Fetch verification keys before spending a single-use refresh token.
     let keys = auth_http("https://auth.openai.com/.well-known/jwks.json", "") catch {
@@ -258,6 +285,8 @@ priv fn exchange(account: ChatAccount, client: str, nonce: str, form: str) -> Ch
     if subject.is_empty() || (!account.subject.is_empty() && account.subject != subject) {
         fail invalid("The ChatGPT account does not match the saved registration. Run euler login with the original account.")
     }
+    // RFC 6749 §6 allows refresh responses to omit refresh_token when the old one stays valid.
+    if t.refresh_token.is_empty() && !fallback_refresh.is_empty() { t.refresh_token = fallback_refresh.clone() }
     if plan_allowed(t.scope) && t.refresh_token.is_empty() { fail invalid("Missing ChatGPT refresh token. Run euler login again.") }
     ChatAccount { ext_agent_host_id: account.ext_agent_host_id.clone(), client_id: client.clone(), subject, tokens: .Some(move t), saved_at: saved }
 }
@@ -277,18 +306,41 @@ priv fn login() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.
     let dir = chat_dir()?
     std.sys.Fs.make_dir_all(std.path.parent(dir) catch { _ => fail invalid("Invalid HOME directory.") })?
     if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 448)? }
-    let lock = chat_lock(dir)?
-    defer std.sys.Fs.Lock.release(move lock)
-    let active = read_account("$dir/session.json")?
-    let account = if active is .Some(existing) { existing } else if read_account("$dir/registration.json")? is .Some(reg) { reg } else {
-        let id = std.Uuid.v4() catch { _ => fail invalid("Cannot generate a secure ChatGPT host identifier.") }
-        let initial = ChatAccount { ext_agent_host_id: "urn:uuid:${id.text()}" }
-        save_account(dir, "registration.json", initial)?
-        initial
+    // Read or create registration under lock, then release before the browser wait
+    // so concurrent Euler runs can still read or refresh tokens.
+    let account = {
+        let lock = chat_lock(dir)?
+        defer std.sys.Fs.Lock.release(move lock)
+        let active = read_account("$dir/session.json")?
+        if active is .Some(existing) { existing } else if read_account("$dir/registration.json")? is .Some(reg) { reg } else {
+            let id = std.Uuid.v4() catch { _ => fail invalid("Cannot generate a secure ChatGPT host identifier.") }
+            let initial = ChatAccount { ext_agent_host_id: "urn:uuid:${id.text()}" }
+            save_account(dir, "registration.json", initial)?
+            initial
+        }
     }
+    // Snapshot initial on-disk state so concurrent login/logout is detected
+    // without breaking first-time invalid_grant retries that update account.client_id.
+    let disk_client_id = account.client_id.clone()
+    let disk_subject = account.subject.clone()
+    let disk_has_tokens = account.tokens.is_some()
+    let disk_saved_at = account.saved_at
     let retry = true
     loop {
         let (client, nonce, form) = authorize(account)?
+        let lock = chat_lock(dir)?
+        defer std.sys.Fs.Lock.release(move lock)
+        // Re-check disk state under lock so a concurrent login or logout is never overwritten.
+        let current: Option<ChatAccount> = if read_account("$dir/session.json")? is .Some(existing) { .Some(existing) }
+            else { read_account("$dir/registration.json")? }
+        if current is .Some(cur) && (cur.ext_agent_host_id != account.ext_agent_host_id ||
+            cur.client_id != disk_client_id || cur.subject != disk_subject ||
+            cur.tokens.is_some() != disk_has_tokens || cur.saved_at != disk_saved_at) {
+            fail invalid("ChatGPT sign-in state changed while waiting; run euler login again.")
+        }
+        if current.is_none() {
+            fail invalid("ChatGPT sign-in state changed while waiting; run euler login again.")
+        }
         let next = exchange(account, client, nonce, form) catch {
             jsonrpc.RpcError { message, .. } => {
                 if message == "invalid_client" {
@@ -323,11 +375,10 @@ priv fn access_token() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, st
     defer std.sys.Fs.Lock.release(move lock)
     let .Some(account) = read_account("$dir/session.json")? else { fail invalid(OAUTH_LOGIN.clone()) }
     let .Some(tokens) = account.tokens else { fail invalid(OAUTH_LOGIN.clone()) }
-    if !plan_allowed(tokens.scope) { fail invalid(OAUTH_CONSENT.clone()) }
-    if !valid_bearer(tokens.access_token) || !tokens.token_type.eq_ignore_ascii_case("Bearer") { fail invalid(OAUTH_LOGIN.clone()) }
+    check_chat_tokens(tokens)?
     if fresh_chat_token(account.saved_at, tokens.expires_in, oauth_now()) { return take_bearer(move account)? }
     let form = "grant_type=refresh_token&client_id=${oauth_escape(account.client_id)}&refresh_token=${oauth_escape(tokens.refresh_token)}&resource=${oauth_escape(OAUTH_RESOURCE)}"
-    let next = exchange(account, account.client_id, "", form) catch {
+    let next = exchange(account, account.client_id, "", form, tokens.refresh_token) catch {
         jsonrpc.RpcError { message, .. } => {
             if message == "invalid_client" {
                 reset_registration(dir, account)?

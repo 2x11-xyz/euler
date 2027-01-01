@@ -1,9 +1,9 @@
 Package {
     name: "euler"
-    version: "0.1.0-alpha.2"
+    version: "0.1.0-alpha.3"
     toolchain: "0.0.26"
     entry: "euler.main"
-    ffi: Ffi { symbols: ["flistxattr", "tcflush"] }
+    ffi: Ffi { symbols: ["flistxattr", "fgetxattr", "faccessat", "tcflush"] }
     deps: [
         Dep { name: "jsonrpc", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

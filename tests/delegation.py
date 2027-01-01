@@ -133,7 +133,7 @@ def direct(root):
     (root / 'direct').touch()
     (root / 'spec').write_text(json.dumps(SPEC))
     report = sp.check_output([FIXTURE, 'run', 'spec'], cwd=root, env=env, stderr=sp.PIPE)
-    assert b'Attempts: 1/3' in report and (root / 'calls').read_text().strip() == '0'
+    assert b'Attempts: 1/4' in report and (root / 'calls').read_text().strip() == '0'
 
 
 if __name__ == '__main__':

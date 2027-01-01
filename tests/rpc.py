@@ -130,15 +130,16 @@ def lifecycle(root):
 
 
 def provider_failure(root):
-    # No fixture in the isolated PATH. A failed launch must be observable and charged.
+    # No fixture in the isolated PATH. A failed launch is observable and charged,
+    # and recorded as a definitive preflight failure so resume needs no retry_token.
     with server(root) as p:
         call(p, 'start', SPEC)
         until(lambda: not call(p, 'status')['running'])
         s = call(p, 'status')
-        assert s['failure'] and s['attempts'] == 1 and s['retry_token']
+        assert s['failure'] and s['attempts'] == 1 and not s.get('retry_token')
         assert not children(p)
         offline(root)
-        assert call(p, 'resume', {'retry_token': s['retry_token']})['running']
+        assert call(p, 'resume')['running']
         # Leave a partial frame on stdin: work must finish without more input.
         p.stdin.write(b'{"jsonrpc":"2.0",')
         p.stdin.flush()

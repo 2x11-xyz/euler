@@ -239,7 +239,7 @@ async def main(resources):
             if type(params.get("protocolVersion")) is not int:
                 raise ValueError
             initialized = True
-            result = dict(protocolVersion=1, agentInfo=dict(name="Euler", version="0.1.0-alpha.2"),
+            result = dict(protocolVersion=1, agentInfo=dict(name="Euler", version="0.1.0-alpha.3"),
                           authMethods=[], agentCapabilities=dict(loadSession=True,
                               sessionCapabilities=dict(close={}, list={})))
         elif not initialized:

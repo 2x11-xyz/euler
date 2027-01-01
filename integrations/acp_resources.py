@@ -19,8 +19,14 @@ def servers(configs, cwd):
     for config in configs:
         if not isinstance(config, dict) or config.get('type', 'stdio') != 'stdio' or not config.get('name'):
             raise ValueError
-        env = {pair['name']: pair['value'] for pair in config['env']}
-        result.append(StdioServerParameters(command=config['command'], args=config['args'],
+        raw_env = [] if config.get('env') is None else config['env']
+        raw_args = [] if config.get('args') is None else config['args']
+        if not isinstance(raw_env, list) or not isinstance(raw_args, list):
+            raise ValueError
+        env = {k: os.environ[k] for k in ('PATH', 'HOME', 'LANG', 'TMPDIR') if k in os.environ}
+        for pair in raw_env:
+            env[pair['name']] = pair['value']
+        result.append(StdioServerParameters(command=config['command'], args=raw_args,
                                             env=env, cwd=cwd))
     return result
 

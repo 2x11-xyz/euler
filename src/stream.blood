@@ -27,7 +27,7 @@ priv fn stream_text(url: str, move config: http.StreamConfig = .{}) -> u8
     let code = transmit(url, token, body, .Text(model[7..].clone()), move config)?
     if code == 41 || code == 47 { fail invalid("OpenAI API authorization failed") }
     if code == 42 { fail invalid("OpenAI API usage limit reached") }
-    if code == 43 { fail invalid("OpenAI API request failed") }
+    if code == 43 || code == 49 { fail invalid("OpenAI API request failed") }
     if code == 44 { fail invalid("invalid or incomplete OpenAI text stream") }
     if code != 0 { fail invalid("OpenAI API connection failed") }
     0
@@ -48,6 +48,10 @@ priv fn text_body(request: TextRequest, model: str) -> str fails { jsonrpc.RpcEr
 priv struct TextStream { stream: Stream, emitted: str = "" }
 
 priv fn text_event(mut state: TextStream, line: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError, jsonrpc.RpcError } {
+    if state.stream.settled {
+        receive(mut state.stream, line)?
+        return
+    }
     let event = decode_event(line)?
     if event.kind != "response.output_text.delta" {
         receive_event(mut state.stream, move event)?

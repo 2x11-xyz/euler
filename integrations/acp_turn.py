@@ -72,12 +72,16 @@ def render_event(cursor, event, cwd, pending, update):
         else:
             pending = _proposal(cursor, proposal, cwd)
             update(sessionUpdate="tool_call", **_public_call(pending))
-    elif pending and event.keys() & {"Started", "Result", "Denied", "Resolved"}:
+    elif pending and event.keys() & {"Started", "Result", "Denied", "Resolved", "Stopped"}:
         if "Started" in event:
             update(sessionUpdate="tool_call_update", toolCallId=pending["toolCallId"],
                    status="in_progress")
             return pending
-        if "Denied" in event:
+        if "Stopped" in event:
+            if event["Stopped"].get("reason") != "cancelled_before_launch":
+                return pending
+            state, outcome = "failed", "Cancelled before execution."
+        elif "Denied" in event:
             state, outcome = "failed", "Denied"
         elif "Resolved" in event:
             state = "failed"
@@ -131,7 +135,11 @@ async def run_turn(session, text, update, ask, options, on_started) -> str:
         if status["state"] == "ready" and cursor == 0:
             await call("start", prompt=text, **options)
             on_started()
-        elif status["state"] == "complete":
+        elif status["state"] == "complete" or (
+                status["state"] == "failed" and status.get("failure") == _BUDGET) or (
+                status["state"] in ("ready", "checkpoint") and status.get("stop_reason") in ("cancelled", "cancelled_before_launch")) or (
+                status["state"] in ("ready", "failed", "checkpoint") and status.get("stop_reason") in (
+                    "refused", "authorization", "usage_limit", "client_rejected", "preflight_error")):
             await call("prompt", prompt=text, cursor=cursor)
         else:
             raise RuntimeError("Session is not ready for a prompt")

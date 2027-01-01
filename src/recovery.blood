@@ -54,22 +54,25 @@ priv fn recovery_ready(log: Ledger, retry: bool, grant: str = "--retry-uncertain
     true
 }
 
-priv fn resume(path: str, retry: bool, program: str, follow: str) -> u8
+priv fn resume(path: str, retry: bool, program: str, follow: str, json_out: bool = false) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, Metadata, TerminalInput }
     fails { std.sys.IoError, jsonrpc.RpcError } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteNoFollow, 384)?
     defer std.sys.Fs.close_quiet(move fd)
     let log = restore(fd, path, true)?
     if coding(log) {
-        let c = Control { log, code_root: workspace_id()?, authenticated: program != SELF || signed_in(), ask: ask_enabled()? }
+        let _ = command_timeout_ns()?
+        let jst = std.sys.Fs.stat_fd(fd)?
+        let c = Control { log, code_root: workspace_id()?, auth_error: auth_error_for(program), ask: ask_enabled()?, journal_id: .Some((jst.dev, jst.inode)) }
         if !follow.is_empty() {
             let cursor = c.log.entries.len()
             prompt_code(mut c, cursor, follow.clone())?
             persist(c.log, fd, cursor)?
         }
-        return code_cli(mut c, fd, program, retry)?
+        return code_cli(mut c, fd, program, retry, json_out)?
     }
     if !follow.is_empty() { fail invalid("follow-ups require a coding journal") }
+    if json_out { fail invalid("--json is only supported for coding journals") }
     if classifying(log) { fail invalid("classification cannot resume; inspect status or verify") }
     if !log.slots.is_empty() && log.slots[0].finished != 0 {
         report(log)?
@@ -81,11 +84,11 @@ priv fn resume(path: str, retry: bool, program: str, follow: str) -> u8
         persist(log, fd, before)?
         fail invalid("not enough attempts to finish the remaining calls and synthesis; no new work started")
     }
-    if program == SELF && !signed_in() { fail invalid(LOGIN_REQUIRED.clone()) }
+    if auth_error_for(program) is .Some(msg) { fail invalid(msg) }
     execute(mut log, fd, program)?
 }
 
-priv fn status(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, jsonrpc.RpcError } {
+priv fn status(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, jsonrpc.RpcError } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow, 0)?
     defer std.sys.Fs.close_quiet(move fd)
     let busy = try { std.sys.Fs.lock(fd, .SharedNonBlocking)?; false } catch {
@@ -101,6 +104,7 @@ priv fn status(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.
         let state = code_status(Control { log })?
         std.sys.Stdio.write_out("Coding: ${state.state} · ${state.turn_attempts}/${state.max_calls} calls this turn, ${state.attempts} total, cursor ${state.cursor}\n")?
         if state.stop_reason is .Some(reason) { std.sys.Stdio.write_out("Stopped: $reason\n")? }
+        if state.failure is .Some(msg) { std.sys.Stdio.write_out("Failure: $msg\n")? }
         if state.proposal is .Some(action) {
             if state.state == "ready" { std.sys.Stdio.write_out("Not started; resume will execute this action.\n")? }
             show_action(action)

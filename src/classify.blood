@@ -104,12 +104,12 @@ priv fn submit_classifier(mut log: Ledger, raw: [u8], keys: Vec<str>) fails { js
 }
 
 priv fn unique_json(value: std.json.Cursor, depth: u64) fails { std.json.Bad, jsonrpc.RpcError } {
-    if depth > 32 { fail invalid("classifier data nested too deeply") }
+    if depth > 32 { fail invalid("JSON data nested too deeply") }
     let cursor = value
     if value.kind()? == .Object {
         let seen = Set.new<str>()
         while cursor.next_field()? is .Some(field) {
-            if !seen.insert(field.key_str()?) { fail invalid("duplicate classifier field") }
+            if !seen.insert(field.key_str()?) { fail invalid("duplicate JSON field") }
             unique_json(field.value, depth + 1)?
         }
     } else if value.kind()? == .Array {

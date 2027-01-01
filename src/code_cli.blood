@@ -6,12 +6,13 @@ priv fn edit_preview(a: Action) -> str {
     text
 }
 
-priv fn show_action(a: Action) needs { std.sys.Stdio } {
+priv fn show_action(a: Action) needs { std.sys.Env, std.sys.Stdio } {
     std.sys.Stdio.eprintln("${a.tool}: ${quoted(a.basis)}")
     if a.tool == "edit" {
         std.sys.Stdio.eprintln("  ${edit_preview(a)}")
     } else if a.tool == "run" {
-        std.sys.Stdio.eprintln("  Unrestricted command as your user (60s):")
+        let secs = (command_timeout_ns() ?? COMMAND_NS) / 1_000_000_000
+        std.sys.Stdio.eprintln("  Unrestricted command as your user (${secs}s):")
         for arg in a.argv { std.sys.Stdio.eprintln("  ${quoted(arg)}") }
     }
 }
@@ -57,7 +58,8 @@ priv fn report_code(log: Ledger) needs { std.sys.Stdio } fails { std.sys.IoError
                 heading
             },
             .Turn { prompt } => "Follow-up: ${quoted(prompt)}",
-            .Stopped { reason } => "Stopped: $reason",
+            .Stopped { reason, .. } => "Stopped: $reason",
+            .Invalid { reason, .. } => "Invalid action: ${quoted(reason)}",
             .Call { retry } => if retry.is_empty() { continue } else { "Retry uncertain model call" },
             .Proposal { action, .. } => {
                 let detail = match action.tool {
@@ -96,11 +98,19 @@ priv fn run_code(mut c: Control, fd: std.os.Fd, program: str)
     defer std.sys.SignalWatcher.close(move signals)?
     let jobs = Vec.new_linear<Job>()
     defer stop_all(move jobs)
-    let cmd = provider_command(c.log, program)?
+    let cmd = provider_command(c.log, program) catch {
+        jsonrpc.RpcError { code: ec, message, data } => {
+            if step(c.log)? is .Call { .. } { persist_stop(mut c, fd, "preflight_error")? }
+            else { persist_stop(mut c, fd, "cancelled_before_launch")? }
+            fail jsonrpc.RpcError { code: ec, message, data }
+        },
+    }
     let wait: u64 = 0
     while c.running {
         if std.sys.Signals.try_recv(signals)?.is_some() {
-            persist_stop(mut c, fd, "interrupted")?
+            capture_coding_settlement(mut c, mut jobs)
+            let reason = if jobs.is_empty() { "cancelled_before_launch" } else { "interrupted" }
+            persist_stop(mut c, fd, reason)?
             fail invalid("coding run interrupted; inspect status before resuming")
         }
         if jobs.is_empty() {
@@ -118,7 +128,7 @@ priv fn run_code(mut c: Control, fd: std.os.Fd, program: str)
     }
 }
 
-priv fn code_cli(mut c: Control, fd: std.os.Fd, program: str, retry: bool)
+priv fn code_cli(mut c: Control, fd: std.os.Fd, program: str, retry: bool, json_out: bool = false)
     -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, Metadata, TerminalInput }
     fails { std.sys.IoError, jsonrpc.RpcError } {
     if !c.running && !code_finished(c.log) { check_workspace(c)? }
@@ -131,16 +141,17 @@ priv fn code_cli(mut c: Control, fd: std.os.Fd, program: str, retry: bool)
             return 0
         }
         if state.answer is .Some(answer) {
-            if std.sys.Stdio.is_tty(1) && !terminal_hazard(answer) {
+            if json_out || (std.sys.Stdio.is_tty(1) && terminal_hazard(answer)) {
+                std.sys.Stdio.write_out("${quoted(answer)}\n")?
+            } else {
                 std.sys.Stdio.write_out(answer)?
                 std.sys.Stdio.write_out("\n")?
-            } else {
-                std.sys.Stdio.write_out("${quoted(answer)}\n")?
             }
             return 0
         }
         if state.stop_reason is .Some(reason) { std.sys.Stdio.eprintln("Stopped: $reason") }
         let before = c.log.entries.len()
+        c.auth_error = auth_error_for(program)
         if state.state != "ready" && state.proposal is .Some(action) {
             show_action(action)
             let .Some(token) = state.token else { fail invalid("missing consent token") }
@@ -169,62 +180,212 @@ priv fn code_cli(mut c: Control, fd: std.os.Fd, program: str, retry: bool)
     }
 }
 
-priv fn coding_args(args: Vec<str>) -> Option<CodeRequest> {
-    if args.len() != 1 && args.len() != 3 && args.len() != 5 { return .None }
-    let last = args.len() - 1
-    let prompt = args[last]
-    if prompt.starts_with("-") || prompt.trim().is_empty() { return .None }
-    match prompt {
+priv struct CliTask {
+    request: CodeRequest,
+    journal: str = "",
+    json: bool = false,
+    cont: bool = false,
+}
+
+priv fn is_subcommand(arg: str) -> bool {
+    match arg {
         "rpc" | "verify" | "run" | "status" | "classify" | "resume" | "evaluate" |
-        "login" | "logout" | "models" => return .None,
-        _ => {},
+        "login" | "logout" | "models" => true,
+        _ => false,
     }
-    if last == 4 && args[0] == args[2] { return .None }
-    let task = CodeRequest { prompt: prompt.clone() }
+}
+
+priv fn coding_args(args: Vec<str>) -> Option<CliTask> {
+    if args.is_empty() { return .None }
+    let task = CliTask { request: CodeRequest { prompt: "" } }
+    let print_mode = false
+    let saw_model = false
+    let saw_thinking = false
+    let saw_max_calls = false
+    let saw_journal = false
+    let end_flags = false
+    let has_prompt = false
     let i: u64 = 0
-    while i < last {
-        let value = args[i + 1]
-        if value.is_empty() || value.starts_with("-") { return .None }
-        match args[i] {
-            "--model" => { task.model = value.clone() },
-            "--thinking" => { task.thinking = value.clone() },
-            _ => return .None,
+    while i < args.len() {
+        let arg = args[i]
+        if !end_flags && arg == "--" {
+            end_flags = true
+            i += 1
+            continue
         }
-        i += 2
+        if !end_flags && arg.starts_with("-") {
+            match arg {
+                "-p" | "--print" => { print_mode = true; i += 1; continue },
+                "-c" | "--continue" => { task.cont = true; i += 1; continue },
+                "--json" => { task.json = true; i += 1; continue },
+                "-m" | "--model" => {
+                    if saw_model || i + 1 >= args.len() { return .None }
+                    let value = args[i + 1]
+                    if value.is_empty() || value.starts_with("-") { return .None }
+                    task.request.model = value.clone()
+                    saw_model = true
+                    i += 2
+                    continue
+                },
+                "--thinking" => {
+                    if saw_thinking || i + 1 >= args.len() { return .None }
+                    let value = args[i + 1]
+                    if value.is_empty() || value.starts_with("-") { return .None }
+                    task.request.thinking = value.clone()
+                    saw_thinking = true
+                    i += 2
+                    continue
+                },
+                "--max-calls" => {
+                    if saw_max_calls || i + 1 >= args.len() { return .None }
+                    let .Some(n) = parse_u64_positive(args[i + 1]) else { return .None }
+                    if n > 100 { return .None }
+                    task.request.max_calls = .Some(n)
+                    saw_max_calls = true
+                    i += 2
+                    continue
+                },
+                "--journal" => {
+                    if saw_journal || i + 1 >= args.len() { return .None }
+                    let value = args[i + 1]
+                    if value.is_empty() || value.starts_with("-") { return .None }
+                    task.journal = value.clone()
+                    saw_journal = true
+                    i += 2
+                    continue
+                },
+                _ => return .None,
+            }
+        }
+        if has_prompt { return .None }
+        if !end_flags && !print_mode && !task.cont && is_subcommand(arg) { return .None }
+        if arg.trim().is_empty() { return .None }
+        task.request.prompt = arg.clone()
+        has_prompt = true
+        i += 1
+    }
+    if task.cont && (saw_model || saw_thinking || saw_max_calls || saw_journal) { return .None }
+    if !has_prompt && !task.cont && !print_mode && !saw_model && !saw_thinking && !saw_max_calls && !saw_journal && !task.json {
+        return .None
     }
     .Some(move task)
 }
 
-priv fn coding_prompt(move task: CodeRequest, program: str, interactive: bool = false) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, Metadata, TerminalInput }
-    fails { std.sys.IoError, jsonrpc.RpcError } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    if !home.starts_with("/") { fail invalid("set HOME to an absolute directory") }
-    let key = "euler-${std.sys.Clock.wall().ns}"
-    let c = Control { live_key: .Some(key.clone()), code_root: workspace_id()?, authenticated: program != SELF || signed_in() }
-    begin_code(mut c, move task)?
-    let dir = "$home/.local/share/euler/runs"
-    std.sys.Fs.make_dir_all("$home/.local/share/euler")?
-    std.sys.Fs.create_dir_mode(dir, 448) catch {
-        std.sys.IoError { kind: .Exists, .. } => {
-            if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { fail invalid("expected a local runs directory") }
-        },
+priv fn read_stdin_prompt() -> str needs { std.sys.Stdio } fails { std.sys.IoError, jsonrpc.RpcError } {
+    let data = std.sys.Stdio.read_all_bytes(MAX_TEXT + 1) catch {
+        std.sys.IoError { kind: .Invalid, .. } => fail invalid("stdin prompt exceeds 16 KiB"),
         _ => ?,
     }
-    let path = "$dir/$key.jsonl"
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384)?
+    if data.len() > MAX_TEXT { fail invalid("stdin prompt exceeds 16 KiB") }
+    let text = data.to_str() catch { std.Malformed { .. } => fail invalid("stdin prompt must be valid UTF-8") }
+    text.trim().clone()
+}
+
+priv fn latest_journal(root: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, jsonrpc.RpcError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") { fail invalid("set HOME to an absolute directory") }
+    let dir = "$home/.local/share/euler/runs"
+    if !std.sys.Fs.exists(dir)? { fail invalid("no previous coding session for this directory; start one with euler \"your task\"") }
+    let best_path = ""
+    let has_best = false
+    let best_mtime: i64 = 0
+    for item in std.sys.Fs.list(dir)? {
+        if !item.name.ends_with(".jsonl") { continue }
+        let path = "$dir/${item.name}"
+        let st = std.sys.Fs.lstat(path) ?? continue
+        if !(st.kind is .File) || (st.mode & 63) != 0 || st.len == 0 { continue }
+        let mtime = st.modified.ns
+        if has_best && mtime < best_mtime { continue }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow, 0) ?? continue
+        defer std.sys.Fs.close_quiet(move fd)
+        let first_line = std.bytes.Bytes.new()
+        let chunk = std.bytes.Bytes.new()
+        let found_nl = false
+        while first_line.len() <= MAX_FRAME {
+            let n = std.sys.Fs.read_some(fd, mut chunk) ?? break
+            if n == 0 { break }
+            let view = chunk.view_of()
+            let nl = std.bytes.find_byte(view, 0, view.len(), '\n')
+            if nl < view.len() {
+                first_line.push_bytes(view[0..nl])
+                found_nl = true
+                break
+            }
+            first_line.push_bytes(view)
+            chunk.clear()
+        }
+        if !found_nl || first_line.len() > MAX_FRAME { continue }
+        let entry = std.json.decode_bytes<Entry>(first_line.view_of()) ?? continue
+        if entry.event is .Code(.Begin { root: r, .. }) && r == root {
+            if !has_best || mtime > best_mtime || (mtime == best_mtime && path > best_path) {
+                has_best = true
+                best_mtime = mtime
+                best_path = path
+            }
+        }
+    }
+    if best_path.is_empty() {
+        fail invalid("no previous coding session for this directory; start one with euler \"your task\"")
+    }
+    best_path
+}
+
+priv fn coding_prompt(move cli_task: CliTask, program: str, interactive: bool = false) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, Metadata, TerminalInput }
+    fails { std.sys.IoError, jsonrpc.RpcError } {
+    if cli_task.cont {
+        let prompt = cli_task.request.prompt
+        if prompt.is_empty() && !std.sys.Stdio.is_tty(0) { prompt = read_stdin_prompt()? }
+        let path = latest_journal(workspace_id()?)?
+        std.sys.Stdio.eprintln("Journal: ${quoted(path)}")
+        return resume(path, false, program, prompt, cli_task.json)?
+    }
+    let task = move cli_task.request
+    if task.prompt.is_empty() {
+        if std.sys.Stdio.is_tty(0) { fail invalid("provide a prompt argument or pipe one on stdin") }
+        task.prompt = read_stdin_prompt()?
+        if task.prompt.is_empty() { fail invalid("empty prompt on stdin") }
+    }
+    let key = "euler-${std.sys.Clock.wall().ns}"
+    let c = Control { live_key: .Some(key.clone()), code_root: workspace_id()?, auth_error: auth_error_for(program), project_context: load_project_context() }
+    begin_code(mut c, move task)?
+    let path = ""
+    let dir = ""
+    if cli_task.journal.is_empty() {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if !home.starts_with("/") { fail invalid("set HOME to an absolute directory") }
+        dir = "$home/.local/share/euler/runs"
+        std.sys.Fs.make_dir_all("$home/.local/share/euler")?
+        std.sys.Fs.create_dir_mode(dir, 448) catch {
+            std.sys.IoError { kind: .Exists, .. } => {
+                if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { fail invalid("expected a local runs directory") }
+            },
+            _ => ?,
+        }
+        path = "$dir/$key.jsonl"
+    } else {
+        path = cli_task.journal
+        dir = std.path.parent(path) ?? "."
+        if dir.is_empty() { dir = "." }
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384) catch {
+        std.sys.IoError { kind: .Exists, .. } => fail invalid("journal already exists; use euler resume ${quoted(path)}"),
+        _ => ?,
+    }
     defer std.sys.Fs.close_quiet(move fd)
+    let jst = std.sys.Fs.stat_fd(fd)?
+    c.journal_id = .Some((jst.dev, jst.inode))
     std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
     persist(c.log, fd, 0)?
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
     std.sys.Stdio.eprintln("Journal: ${quoted(path)}")
     loop {
-        let result = code_cli(mut c, fd, program, false)?
+        let result = code_cli(mut c, fd, program, false, cli_task.json)?
         if !interactive || !code_finished(c.log) { return result }
         let next = ask_task("\nFollow-up (Enter to exit)\n> ")?
         if next.is_empty() { return 0 }
         let cursor = c.log.entries.len()
-        c.authenticated = program != SELF || signed_in()
+        c.auth_error = auth_error_for(program)
         c.code_root = workspace_id()?
         prompt_code(mut c, cursor, move next)?
         persist(c.log, fd, cursor)?
