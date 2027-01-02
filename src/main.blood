@@ -18,5 +18,5 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
             }
         }
     }
-    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Live, std.sys.Poll.Live, std.os.Libc, euler_core.Metadata, euler_core.TerminalInput } { euler_core.cli(euler_core.SELF, args)? }
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Live, std.sys.Poll.Live, std.os.Libc, euler_core.Metadata, TerminalInput, Terminal } { cli(euler_core.SELF, args)? }
 }

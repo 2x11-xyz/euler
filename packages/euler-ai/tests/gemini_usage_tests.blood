@@ -1,0 +1,74 @@
+namespace euler_ai
+
+// Feed just the terminal counters. HTTP framing, identity and delivery are exercised by multi_provider.py.
+priv fn terminal_gemini() -> GeminiState {
+    GeminiState { provider_id: "google", expected_model: "gemini-2.5-flash", model_checked: true,
+        text_mode: false, has_terminal: true, finish_reason: "STOP", saw_content: true }
+}
+
+test "Gemini usage merges complementary counters and rejects conflicting partials in either order" {
+    let partial = PartialGeminiUsage { prompt: .Some(20), thoughts: .Some(7) }
+    let answer = PartialGeminiUsage { candidates: .Some(6) }
+    let thoughts = PartialGeminiUsage { thoughts: .Some(7) }
+    let complete = PartialGeminiUsage { prompt: .Some(20), candidates: .Some(6) }
+    let conflict = PartialGeminiUsage { candidates: .Some(9) }
+    provide { std.sys.Stdio.Capture, Stdout } {
+        for pair in [[partial, answer], [complete, thoughts]] {
+            let s = terminal_gemini()
+            merge_gemini_usage(mut s, pair[0])?
+            assert s.usage.is_some() == pair[0].candidates.is_some()
+            merge_gemini_usage(mut s, pair[1])?
+            assert s.usage is .Some(u) && u.input_tokens == 20 && u.output_tokens == 13
+        }
+        let total = PartialGeminiUsage { total: .Some(33) }
+        for chunks in [[complete, total, thoughts], [total, complete, thoughts]] {
+            let s = terminal_gemini()
+            s.saw_thought = true
+            merge_gemini_usage(mut s, chunks[0])?
+            assert s.usage.is_none()
+            for chunk in chunks[1..] {
+                merge_gemini_usage(mut s, chunk)?
+                assert s.usage is .Some(u) && u.input_tokens == 20 && u.output_tokens == 13
+            }
+        }
+        for pair in [[complete, conflict], [conflict, complete]] {
+            let s = terminal_gemini()
+            merge_gemini_usage(mut s, pair[0])?
+            let rejected = try { merge_gemini_usage(mut s, pair[1])?; false } catch {
+                Error { message, .. } => message == "conflicting provider usage",
+                _ => ?,
+            }
+            assert rejected
+            if pair[0].prompt.is_some() { assert s.usage is .Some(u) && u.input_tokens == 20 && u.output_tokens == 6 }
+            else { assert s.usage.is_none() }
+        }
+    }
+}
+
+test "Gemini usage never promotes a mismatched thought-only total on truncation" {
+    let partial = "\"promptTokenCount\":20,\"thoughtsTokenCount\":7"
+    for total in [25u64, 33] {
+        let count = "\"totalTokenCount\":$total"
+        for pair in [[partial.clone(), count.clone()], [count.clone(), partial.clone()], ["$partial,$count", ""]] {
+            let s = terminal_gemini()
+            s.saw_content = false
+            s.saw_thought = true
+            s.truncated = true
+            s.finish_reason = "MAX_TOKENS"
+            provide { std.sys.Stdio.Capture, Stdout } {
+                let reason = try {
+                    for fields in pair {
+                        let _ = gemini_event(mut s, "{\"usageMetadata\":{$fields}}", false)?
+                    }
+                    gemini_finish(move s)?
+                    "accepted"
+                } catch {
+                    Error { message, .. } => move message,
+                    _ => ?,
+                }
+                assert reason == (if total == 25 { "invalid provider usage" } else { "incomplete Gemini billing counters" })
+                assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            }
+        }
+    }
+}

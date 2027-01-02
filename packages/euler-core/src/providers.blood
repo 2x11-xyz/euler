@@ -134,7 +134,7 @@ priv fn resolve_default_model(program: str, allow_chat_oauth: bool = true) -> st
     euler_ai.MODEL
 }
 
-priv fn interactive_ready() -> bool needs { std.sys.Env, std.sys.Fs } {
+pub fn interactive_ready() -> bool needs { std.sys.Env, std.sys.Fs } {
     let auth = inspect_provider_auth(SELF)
     let canonical = euler_ai.selected_model(auth.default_model, euler_ai.THINKING) catch { euler_ai.Error { .. } => return false }
     check_provider_auth(auth, canonical).is_none()

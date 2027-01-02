@@ -17,36 +17,6 @@ priv fn show_action(a: Action) needs { std.sys.Env, std.sys.Stdio } {
     }
 }
 
-pub extern service TerminalInput {
-    fn flush(fd: i32, queue: i32) -> i32 = "tcflush";
-}
-
-// Discard typeahead before showing a new question. A paste must not approve
-// a proposal, describe an unknown result or silently fund another turn.
-priv fn fresh_input() needs { TerminalInput } fails { jsonrpc.RpcError } {
-    if TerminalInput.flush(0, 0) != 0 { fail invalid("cannot clear pending terminal input") }
-}
-
-priv fn terminal_line(prompt: bool = false) -> str needs { std.sys.Stdio } fails { std.sys.IoError, jsonrpc.RpcError } {
-    let input = std.bytes.Bytes.new()
-    let n = std.sys.Stdio.read_in_max(mut input, MAX_TEXT)?
-    if n == 0 {
-        if prompt { return "" }
-        fail invalid("paused; use euler resume JOURNAL")
-    }
-    // Linux canonical input can silently truncate a line at 4096 bytes including LF.
-    if n >= 4096 { fail invalid("terminal line too long; use a shorter line or a quoted command-line prompt") }
-    let text = input.to_str() catch { std.Malformed { .. } => fail invalid("invalid terminal input") }
-    if !text.ends_with("\n") || std.bytes.count_byte(text, 10) != 1 { fail invalid("expected one complete input line") }
-    text.trim().clone()
-}
-
-priv fn ask_task(label: str) -> str needs { std.sys.Stdio, TerminalInput } fails { std.sys.IoError, jsonrpc.RpcError } {
-    fresh_input()?
-    std.sys.Stdio.write_out(label)?
-    terminal_line(true)?
-}
-
 priv fn report_code(log: Ledger) needs { std.sys.Stdio } fails { std.sys.IoError, jsonrpc.RpcError } {
     if !code_finished(log) { fail invalid("incomplete coding run") }
     for entry in log.entries {
@@ -129,7 +99,7 @@ priv fn run_code(mut c: Control, fd: std.os.Fd, program: str)
 }
 
 priv fn code_cli(mut c: Control, fd: std.os.Fd, program: str, retry: bool, json_out: bool = false)
-    -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, Metadata, TerminalInput }
+    -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, Metadata, Interaction }
     fails { std.sys.IoError, jsonrpc.RpcError } {
     if !c.running && !code_finished(c.log) { check_workspace(c)? }
     let initial = c.log.entries.len()
@@ -155,22 +125,12 @@ priv fn code_cli(mut c: Control, fd: std.os.Fd, program: str, retry: bool, json_
         if state.state != "ready" && state.proposal is .Some(action) {
             show_action(action)
             let .Some(token) = state.token else { fail invalid("missing consent token") }
-            if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) {
-                fail invalid("${state.state}: use euler resume JOURNAL in a terminal or rpc JOURNAL --code")
-            }
-            fresh_input()?
             if state.state == "unknown" {
-                std.sys.Stdio.eprintln("Outcome unknown. Inspect the workspace first. Describe the observed outcome or leave blank to stop:")
-                let output = terminal_line()?
-                if output.is_empty() { fail invalid("left unresolved") }
-                continue_code(mut c, "resolve", token.clone(), move output)?
+                continue_code(mut c, "resolve", token.clone(), Interaction.resolve()?)?
             } else {
                 let bytes: [u8] = token
-                let code = std.text.from_utf8_lossy(bytes[0..4])
-                std.sys.Stdio.eprintln("Type $code to approve once, or Enter to deny:")
-                let consent = terminal_line()?
-                if !consent.is_empty() && consent != code { fail invalid("not approved; paused") }
-                continue_code(mut c, if consent == code { "approve" } else { "deny" }, token.clone())?
+                let approved = Interaction.confirm(std.text.from_utf8_lossy(bytes[0..4]))?
+                continue_code(mut c, if approved { "approve" } else { "deny" }, token.clone())?
             }
         } else {
             if state.state == "unknown" && !retry { fail invalid("model call may have used quota; resume with --retry-uncertain") }
@@ -178,109 +138,6 @@ priv fn code_cli(mut c: Control, fd: std.os.Fd, program: str, retry: bool, json_
         }
         persist(c.log, fd, before)?
     }
-}
-
-priv struct CliTask {
-    request: CodeRequest,
-    journal: str = "",
-    json: bool = false,
-    cont: bool = false,
-
-}
-
-priv fn is_subcommand(arg: str) -> bool {
-    match arg {
-        "rpc" | "verify" | "run" | "status" | "classify" | "resume" | "evaluate" |
-        "login" | "logout" | "models" | "providers" => true,
-        _ => false,
-    }
-}
-
-priv fn coding_args(args: Vec<str>) -> Option<CliTask> {
-    if args.is_empty() { return .None }
-    let task = CliTask { request: CodeRequest { prompt: "" } }
-    let print_mode = false
-    let saw_model = false
-    let saw_thinking = false
-    let saw_max_calls = false
-    let saw_journal = false
-    let end_flags = false
-    let has_prompt = false
-    let i: u64 = 0
-    while i < args.len() {
-        let arg = args[i]
-        if !end_flags && arg == "--" {
-            end_flags = true
-            i += 1
-            continue
-        }
-        if !end_flags && arg.starts_with("-") {
-            match arg {
-                "-p" | "--print" => { print_mode = true; i += 1; continue },
-                "-c" | "--continue" => { task.cont = true; i += 1; continue },
-                "--json" => { task.json = true; i += 1; continue },
-                "-m" | "--model" => {
-                    if saw_model || i + 1 >= args.len() { return .None }
-                    let value = args[i + 1]
-                    if value.is_empty() || value.starts_with("-") { return .None }
-                    task.request.model = std.json.encode(value)
-
-                    saw_model = true
-                    i += 2
-                    continue
-                },
-                "--thinking" => {
-                    if saw_thinking || i + 1 >= args.len() { return .None }
-                    let value = args[i + 1]
-                    if value.is_empty() || value.starts_with("-") { return .None }
-                    task.request.thinking = value.clone()
-                    saw_thinking = true
-                    i += 2
-                    continue
-                },
-                "--max-calls" => {
-                    if saw_max_calls || i + 1 >= args.len() { return .None }
-                    let .Some(n) = parse_u64_positive(args[i + 1]) else { return .None }
-                    if n > 100 { return .None }
-                    task.request.max_calls = .Some(n)
-                    saw_max_calls = true
-                    i += 2
-                    continue
-                },
-                "--journal" => {
-                    if saw_journal || i + 1 >= args.len() { return .None }
-                    let value = args[i + 1]
-                    if value.is_empty() || value.starts_with("-") { return .None }
-                    task.journal = value.clone()
-                    saw_journal = true
-                    i += 2
-                    continue
-                },
-                _ => return .None,
-            }
-        }
-        if has_prompt { return .None }
-        if !end_flags && !print_mode && !task.cont && is_subcommand(arg) { return .None }
-        if arg.trim().is_empty() { return .None }
-        task.request.prompt = arg.clone()
-        has_prompt = true
-        i += 1
-    }
-    if task.cont && (saw_model || saw_thinking || saw_max_calls || saw_journal) { return .None }
-    if !has_prompt && !task.cont && !print_mode && !saw_model && !saw_thinking && !saw_max_calls && !saw_journal && !task.json {
-        return .None
-    }
-    .Some(move task)
-}
-
-priv fn read_stdin_prompt() -> str needs { std.sys.Stdio } fails { std.sys.IoError, jsonrpc.RpcError } {
-    let data = std.sys.Stdio.read_all_bytes(MAX_TEXT + 1) catch {
-        std.sys.IoError { kind: .Invalid, .. } => fail invalid("stdin prompt exceeds 16 KiB"),
-        _ => ?,
-    }
-    if data.len() > MAX_TEXT { fail invalid("stdin prompt exceeds 16 KiB") }
-    let text = data.to_str() catch { std.Malformed { .. } => fail invalid("stdin prompt must be valid UTF-8") }
-    text.trim().clone()
 }
 
 priv fn latest_journal(root: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, jsonrpc.RpcError } {
@@ -332,29 +189,17 @@ priv fn latest_journal(root: str) -> str needs { std.sys.Env, std.sys.Fs } fails
     best_path
 }
 
-priv fn coding_prompt(move cli_task: CliTask, program: str, interactive: bool = false) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, Metadata, TerminalInput }
+priv fn coding_prompt(move options: CodingOptions, program: str, ask: bool, interactive: bool) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.os.Libc, Metadata, Interaction }
     fails { std.sys.IoError, jsonrpc.RpcError } {
-    if cli_task.cont {
-        let prompt = cli_task.request.prompt
-        if prompt.is_empty() && !std.sys.Stdio.is_tty(0) { prompt = read_stdin_prompt()? }
-        let path = latest_journal(workspace_id()?)?
-        std.sys.Stdio.eprintln("Journal: ${quoted(path)}")
-        return resume(path, false, program, prompt, cli_task.json)?
-    }
-    let task = move cli_task.request
-
-    if task.prompt.is_empty() {
-        if std.sys.Stdio.is_tty(0) { fail invalid("provide a prompt argument or pipe one on stdin") }
-        task.prompt = read_stdin_prompt()?
-        if task.prompt.is_empty() { fail invalid("empty prompt on stdin") }
-    }
+    let CodingOptions { prompt, model, thinking, max_calls, journal, json } = move options
+    let task = CodeRequest { prompt, model: if model is .Some(id) { std.json.encode(id) } else { "" }, thinking, max_calls, ask }
     let key = "euler-${std.sys.Clock.wall().ns}"
     let c = Control { live_key: .Some(key.clone()), code_root: workspace_id()?, provider_auth: inspect_provider_auth(program), project_context: load_project_context() }
     begin_code(mut c, move task)?
     let path = ""
     let dir = ""
-    if cli_task.journal.is_empty() {
+    if journal.is_empty() {
         let home = std.sys.Env.var("HOME") ?? ""
         if !home.starts_with("/") { fail invalid("set HOME to an absolute directory") }
         dir = "$home/.local/share/euler/runs"
@@ -367,7 +212,7 @@ priv fn coding_prompt(move cli_task: CliTask, program: str, interactive: bool = 
         }
         path = "$dir/$key.jsonl"
     } else {
-        path = cli_task.journal
+        path = journal
         dir = std.path.parent(path) ?? "."
         if dir.is_empty() { dir = "." }
     }
@@ -383,9 +228,9 @@ priv fn coding_prompt(move cli_task: CliTask, program: str, interactive: bool = 
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
     std.sys.Stdio.eprintln("Journal: ${quoted(path)}")
     loop {
-        let result = code_cli(mut c, fd, program, false, cli_task.json)?
+        let result = code_cli(mut c, fd, program, false, json)?
         if !interactive || !code_finished(c.log) { return result }
-        let next = ask_task("\nFollow-up (Enter to exit)\n> ")?
+        let next = Interaction.follow_up()?
         if next.is_empty() { return 0 }
         let cursor = c.log.entries.len()
         c.provider_auth = inspect_provider_auth(program)

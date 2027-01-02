@@ -1,0 +1,84 @@
+namespace euler
+
+pub extern service TerminalInput {
+    fn flush(fd: i32, queue: i32) -> i32 = "tcflush";
+}
+
+// Discard typeahead before showing a new question. A paste must not approve
+// a proposal, describe an unknown result or silently fund another turn.
+priv fn fresh_input() needs { TerminalInput } fails { jsonrpc.RpcError } {
+    if TerminalInput.flush(0, 0) != 0 { fail jsonrpc.RpcError.invalid_params("cannot clear pending terminal input") }
+}
+
+priv fn terminal_line(prompt: bool = false) -> str needs { std.sys.Stdio } fails { std.sys.IoError, jsonrpc.RpcError } {
+    let input = std.bytes.Bytes.new()
+    let n = std.sys.Stdio.read_in_max(mut input, euler_core.MAX_TEXT)?
+    if n == 0 {
+        if prompt { return "" }
+        fail jsonrpc.RpcError.invalid_params("paused; use euler resume JOURNAL")
+    }
+    // Linux canonical input can silently truncate a line at 4096 bytes including LF.
+    if n >= 4096 { fail jsonrpc.RpcError.invalid_params("terminal line too long; use a shorter line or a quoted command-line prompt") }
+    let text = input.to_str() catch { std.Malformed { .. } => fail jsonrpc.RpcError.invalid_params("invalid terminal input") }
+    if !text.ends_with("\n") || std.bytes.count_byte(text, 10) != 1 { fail jsonrpc.RpcError.invalid_params("expected one complete input line") }
+    text.trim().clone()
+}
+
+priv fn ask_task(label: str) -> str needs { std.sys.Stdio, TerminalInput } fails { std.sys.IoError, jsonrpc.RpcError } {
+    fresh_input()?
+    std.sys.Stdio.write_out(label)?
+    terminal_line(true)?
+}
+
+priv fn read_stdin_prompt() -> str needs { std.sys.Stdio } fails { std.sys.IoError, jsonrpc.RpcError } {
+    let data = std.sys.Stdio.read_all_bytes(euler_core.MAX_TEXT + 1) catch {
+        std.sys.IoError { kind: .Invalid, .. } => fail jsonrpc.RpcError.invalid_params("stdin prompt exceeds 16 KiB"),
+        _ => ?,
+    }
+    if data.len() > euler_core.MAX_TEXT { fail jsonrpc.RpcError.invalid_params("stdin prompt exceeds 16 KiB") }
+    let text = data.to_str() catch { std.Malformed { .. } => fail jsonrpc.RpcError.invalid_params("stdin prompt must be valid UTF-8") }
+    text.trim().clone()
+}
+
+priv fn review_input(state: str) needs { std.sys.Stdio, TerminalInput } fails { jsonrpc.RpcError } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) {
+        fail jsonrpc.RpcError.invalid_params("$state: use euler resume JOURNAL in a terminal or rpc JOURNAL --code")
+    }
+    fresh_input()?
+}
+
+pub layer Terminal: euler_core.Interaction needs { std.sys.Stdio, TerminalInput } {
+    fn initial(model: str) -> str fails { std.sys.IoError, jsonrpc.RpcError } {
+        ask_task("Euler · trusted projects only. Euler edits files and runs commands as you, without a sandbox.\nPrompts and file context go to your configured provider ($model).\nEnter a task, or press Enter to exit.\n> ")?
+    }
+
+    fn follow_up() -> str fails { std.sys.IoError, jsonrpc.RpcError } {
+        ask_task("\nFollow-up (Enter to exit)\n> ")?
+    }
+
+    fn piped(continuing: bool) -> str fails { std.sys.IoError, jsonrpc.RpcError } {
+        if std.sys.Stdio.is_tty(0) {
+            if continuing { return "" }
+            fail jsonrpc.RpcError.invalid_params("provide a prompt argument or pipe one on stdin")
+        }
+        let prompt = read_stdin_prompt()?
+        if !continuing && prompt.is_empty() { fail jsonrpc.RpcError.invalid_params("empty prompt on stdin") }
+        prompt
+    }
+
+    fn confirm(code: str) -> bool fails { std.sys.IoError, jsonrpc.RpcError } {
+        review_input("approval")?
+        std.sys.Stdio.eprintln("Type $code to approve once, or Enter to deny:")
+        let consent = terminal_line()?
+        if !consent.is_empty() && consent != code { fail jsonrpc.RpcError.invalid_params("not approved; paused") }
+        consent == code
+    }
+
+    fn resolve() -> str fails { std.sys.IoError, jsonrpc.RpcError } {
+        review_input("unknown")?
+        std.sys.Stdio.eprintln("Outcome unknown. Inspect the workspace first. Describe the observed outcome or leave blank to stop:")
+        let output = terminal_line()?
+        if output.is_empty() { fail jsonrpc.RpcError.invalid_params("left unresolved") }
+        output
+    }
+}

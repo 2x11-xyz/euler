@@ -1,0 +1,71 @@
+namespace euler_core
+
+// The application owns argv and terminal input. The supervisor owns the journal,
+// including when a prompt, approval or retry is allowed to advance it.
+pub service Interaction {
+    fn initial(model: str) -> str fails { std.sys.IoError, jsonrpc.RpcError }
+    fn follow_up() -> str fails { std.sys.IoError, jsonrpc.RpcError }
+    fn confirm(code: str) -> bool fails { std.sys.IoError, jsonrpc.RpcError }
+    fn resolve() -> str fails { std.sys.IoError, jsonrpc.RpcError }
+    fn piped(continuing: bool) -> str fails { std.sys.IoError, jsonrpc.RpcError }
+}
+
+pub struct CodingOptions {
+    prompt: str = "",
+    model: Option<str> = .None,
+    thinking: str = euler_ai.THINKING,
+    max_calls: Option<u64> = .None,
+    journal: str = "",
+    json: bool = false,
+}
+
+pub enum Command {
+    Providers,
+    Interactive,
+    Code(CodingOptions),
+    Continue { prompt: str, json: bool },
+    Resume { path: str, retry: bool, follow: str, json: bool },
+    Verify { path: str, decisions: bool },
+    Evaluate { path: str, policy: str },
+    Status(str),
+    Rpc(str),
+    LiveRpc { path: str, code: bool },
+    Run { path: str, classifier: bool },
+}
+
+pub fn run_command(program: str, move command: Command) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.os.Libc, Metadata, Interaction }
+    fails { std.sys.IoError, jsonrpc.RpcError } {
+    match move command {
+        .Providers => list_providers()?,
+        .Status(path) => status(path)?,
+        .Verify { path, decisions } => verify(path, decisions)?,
+        .Evaluate { path, policy } => evaluate_file(path, policy)?,
+        .Rpc(path) => offline_rpc(path)?,
+        .LiveRpc { path, code } => live_rpc(path, program, code)?,
+        .Run { path, classifier } => live(path, classifier, program)?,
+        .Resume { path, retry, follow, json } => resume(path, retry, program, follow, json)?,
+        .Continue { prompt, json } => {
+            let _ = ask_enabled()?
+            let _ = command_timeout_ns()?
+            if prompt.is_empty() { prompt = Interaction.piped(true)? }
+            let path = latest_journal(workspace_id()?)?
+            std.sys.Stdio.eprintln("Journal: ${quoted(path)}")
+            resume(path, false, program, prompt, json)?
+        },
+        .Interactive => {
+            let ask = ask_enabled()?
+            let _ = command_timeout_ns()?
+            let model = resolve_default_model(program)
+            let prompt = Interaction.initial(model)?
+            if prompt.is_empty() { return 0 }
+            coding_prompt(CodingOptions { prompt, model: .Some(move model) }, program, ask, true)?
+        },
+        .Code(task) => {
+            let ask = ask_enabled()?
+            let _ = command_timeout_ns()?
+            if task.prompt.is_empty() { task.prompt = Interaction.piped(false)? }
+            coding_prompt(move task, program, ask, false)?
+        },
+    }
+}

@@ -1,0 +1,135 @@
+namespace euler
+
+priv fn is_subcommand(arg: str) -> bool {
+    match arg {
+        "rpc" | "verify" | "run" | "status" | "classify" | "resume" | "evaluate" |
+        "login" | "logout" | "models" | "providers" => true,
+        _ => false,
+    }
+}
+
+priv fn coding_args(args: Vec<str>) -> Option<euler_core.Command> {
+    let task = euler_core.CodingOptions {}
+    let cont = false
+    let print_mode = false
+    let saw_thinking = false
+    let end_flags = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if !end_flags && arg.starts_with("-") {
+            match arg {
+                "--" => { end_flags = true; continue },
+                "-p" | "--print" => { print_mode = true; continue },
+                "-c" | "--continue" => { cont = true; continue },
+                "--json" => { task.json = true; continue },
+                _ => {},
+            }
+            if i == args.len() { return .None }
+            let value = args[i]
+            if value.is_empty() || value.starts_with("-") { return .None }
+            match arg {
+                "-m" | "--model" => {
+                    if task.model.is_some() { return .None }
+                    task.model = .Some(value.clone())
+                },
+                "--thinking" => {
+                    if saw_thinking { return .None }
+                    task.thinking = value.clone()
+                    saw_thinking = true
+                },
+                "--max-calls" => {
+                    if task.max_calls.is_some() || value.len() > 10 || value.starts_with("+") { return .None }
+                    let n = std.num.parse_u64(value) ?? return .None
+                    if n == 0 || n > 100 { return .None }
+                    task.max_calls = .Some(n)
+                },
+                "--journal" => {
+                    if !task.journal.is_empty() { return .None }
+                    task.journal = value.clone()
+                },
+                _ => return .None,
+            }
+            i += 1
+            continue
+        }
+        if !task.prompt.is_empty() || arg.trim().is_empty() { return .None }
+        if !end_flags && !print_mode && !cont && is_subcommand(arg) { return .None }
+        task.prompt = arg.clone()
+    }
+    let configured = task.model.is_some() || saw_thinking || task.max_calls.is_some() || !task.journal.is_empty()
+    if cont {
+        if configured { return .None }
+        return .Some(.Continue { prompt: task.prompt, json: task.json })
+    }
+    if task.prompt.is_empty() && !print_mode && !configured && !task.json { return .None }
+    .Some(.Code(move task))
+}
+
+priv fn command(args: Vec<str>) -> Option<euler_core.Command> {
+    if args.len() == 1 && args[0] == "providers" { return .Some(.Providers) }
+    if args.len() >= 2 && args[0] == "resume" {
+        let json = false
+        let retry = false
+        let follow = ""
+        for i in 2..args.len() {
+            let arg = args[i]
+            if arg == "--json" && !json { json = true }
+            else if arg == "--retry-uncertain" && !retry && follow.is_empty() { retry = true }
+            else if !arg.starts_with("-") && !arg.trim().is_empty() && follow.is_empty() && !retry { follow = arg.clone() }
+            else { return .None }
+        }
+        return .Some(.Resume { path: args[1].clone(), retry, follow, json })
+    }
+    if args.len() == 2 {
+        match args[0] {
+            "verify" => return .Some(.Verify { path: args[1].clone(), decisions: false }),
+            "status" => return .Some(.Status(args[1].clone())),
+            "rpc" => return .Some(.Rpc(args[1].clone())),
+            "run" | "classify" => return .Some(.Run { path: args[1].clone(), classifier: args[0] == "classify" }),
+            _ => {},
+        }
+    }
+    if args.len() == 3 {
+        if args[0] == "verify" && args[2] == "--decisions" { return .Some(.Verify { path: args[1].clone(), decisions: true }) }
+        if args[0] == "evaluate" { return .Some(.Evaluate { path: args[1].clone(), policy: args[2].clone() }) }
+        if args[0] == "rpc" && (args[2] == "--live" || args[2] == "--code") {
+            return .Some(.LiveRpc { path: args[1].clone(), code: args[2] == "--code" })
+        }
+    }
+    coding_args(args)
+}
+
+priv fn cli(program: str, args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.os.Libc, euler_core.Metadata, euler_core.Interaction }
+    fails { std.sys.IoError } {
+    try {
+        if args.is_empty() {
+            if !std.sys.Stdio.is_tty(0) {
+                let prompt = read_stdin_prompt()?
+                if !prompt.is_empty() { return euler_core.run_command(program, .Code(.{ prompt }))? }
+            } else if std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2) && (program != euler_core.SELF || euler_core.interactive_ready()) {
+                return euler_core.run_command(program, .Interactive)?
+            }
+            let welcome = "Euler · research and coding agent\n\nTry the included example offline (no account):\n  ./euler verify examples/visits.jsonl\n\nWork in a trusted project (ChatGPT, API keys, or local llama.cpp/Ollama — run ./euler providers):\n  ./euler login\n  ./euler \"Explain how this project works\"\n\nAll commands: ./euler --help\n"
+            std.sys.Stdio.write_out(welcome)?
+            return 0
+        }
+        if args.len() == 1 && args[0] == "--version" {
+            std.sys.Stdio.write_out("Euler v${euler_core.VERSION}\n")?
+            return 0
+        }
+        if command(args) is .Some(cmd) { return euler_core.run_command(program, move cmd)? }
+        let usage = "euler [-p] [-c] [--json] [--model ID] [--thinking LEVEL] [--max-calls N] [--journal PATH] [--] \"Fix the failing test\"\n    Use trusted projects only. Euler edits files and runs unsandboxed commands as you.\n    Pipe a prompt on stdin, or use -c/--continue to follow up on this directory's last session.\n    Set EULER_ASK=1 to review each edit and command; set EULER_EXEC=\"...\" to wrap commands (e.g. bwrap).\n    Auth: ./euler login (ChatGPT), OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY, OPENCODE_API_KEY, or local llama.cpp/ollama (run ./euler providers).\n    ID: PROVIDER/MODEL or known slug, or EULER_MODEL (default: ${euler_ai.MODEL})\n    LEVEL: none (non-OpenAI), low, medium, high or xhigh (default: ${euler_ai.THINKING})\neuler --stream               One JSON request on stdin, text deltas and usage on stdout\neuler --version               Show the installed version\neuler providers               List supported inference providers, protocols, and auth status\neuler models [PROVIDER]       List ChatGPT models (no arg) or a provider's /models catalog\neuler verify JOURNAL.jsonl    Check the evidence and explain decisions\n    --decisions                Research decisions without provider traces\neuler evaluate JOURNAL.jsonl POLICY.json    Compare actions offline\neuler login | logout          Connect or disconnect ChatGPT\neuler classify SPEC.json      Ask a decision model (uses API quota)\neuler run SPEC.json           Run live workers (uses configured provider auth)\neuler status JOURNAL.jsonl    Show progress and remaining attempts\neuler resume JOURNAL.jsonl [--json] [--retry-uncertain | \"Follow-up\"]    Continue or follow up\neuler rpc JOURNAL.jsonl [--live|--code]    Research or coding RPC; offline by default\nTry: ./euler verify examples/visits.jsonl"
+        if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+            std.sys.Stdio.write_out("$usage\n")?
+            return 0
+        }
+        std.sys.Stdio.eprintln(usage)
+        2u8
+    } catch {
+        jsonrpc.RpcError { message, .. } => { std.sys.Stdio.eprintln(message); 1u8 },
+        _ => ?,
+    }
+}

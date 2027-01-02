@@ -1745,27 +1745,15 @@ def test_openai_metadata_is_not_terminal_usage():
 
 def test_identical_trailing_usage(home, code_sys):
     def handler(req, _n):
-        path = req['path']
-        body = req['body'] or {}
-        if ':streamGenerateContent' in path or req['headers'].get('x-goog-api-key'):
-            # Identical duplicate trailing Gemini usageMetadata -> succeeds in --live-code & --stream
-            return 200, 'text/event-stream', sse(
-                dict(responseId='g_dup', modelVersion='gemini-2.5-flash',
-                     candidates=[dict(content=dict(role='model', parts=[dict(text='{"tool":"finish","answer":"g dup","basis":"b"}')]),
-                                      finishReason='STOP')],
-                     usageMetadata=dict(promptTokenCount=20, candidatesTokenCount=6)),
-                dict(responseId='g_dup', modelVersion='gemini-2.5-flash',
-                     usageMetadata=dict(promptTokenCount=20, candidatesTokenCount=6)),
-            )
-        if body.get('model') == 'dup-same-usage':
-            txt = json.dumps(dict(tool='finish', answer='Same usage ok', basis='b'))
-            return 200, 'text/event-stream', sse(
-                dict(id='su-1', model='dup-same-usage',
-                     choices=[dict(index=0, delta=dict(role='assistant', content=txt), finish_reason='stop')]),
-                dict(id='su-1', model='dup-same-usage', choices=[], usage=dict(prompt_tokens=20, completion_tokens=6)),
-                dict(id='su-1', model='dup-same-usage', choices=[], usage=dict(prompt_tokens=20, completion_tokens=6)),
-                '[DONE]',
-            )
+        assert req['body']['model'] == 'dup-same-usage'
+        txt = json.dumps(dict(tool='finish', answer='Same usage ok', basis='b'))
+        return 200, 'text/event-stream', sse(
+            dict(id='su-1', model='dup-same-usage',
+                 choices=[dict(index=0, delta=dict(role='assistant', content=txt), finish_reason='stop')]),
+            dict(id='su-1', model='dup-same-usage', choices=[], usage=dict(prompt_tokens=20, completion_tokens=6)),
+            dict(id='su-1', model='dup-same-usage', choices=[], usage=dict(prompt_tokens=20, completion_tokens=6)),
+            '[DONE]',
+        )
 
     with LocalServer(handler) as srv:
         ll_env = _llama(srv.port, home)
@@ -1776,25 +1764,9 @@ def test_identical_trailing_usage(home, code_sys):
         r_su_s = _stream(srv, ll_env, model='llama.cpp/dup-same-usage', check=True)
         assert _last(r_su_s)['usage'] == _usage(20, 6)
 
-        r_gd_w = _worker(srv, code_sys, 'google/gemini-2.5-flash', GEMINI)
-        assert _last(r_gd_w)['response']['usage'] == _usage(20, 6)
-        r_gd_s = _stream(srv, GEMINI, model='google/gemini-2.5-flash', check=True)
-        assert _last(r_gd_s)['usage'] == _usage(20, 6)
 
-
-def test_conflicting_trailing_usage(root, work, home, code_sys):
+def test_conflicting_trailing_usage(root, work, home):
     def handler(req, _n):
-        path = req['path']
-        if ':streamGenerateContent' in path or req['headers'].get('x-goog-api-key'):
-            # Conflicting trailing Gemini usageMetadata: {20, 6} then {1, 0}
-            return 200, 'text/event-stream', sse(
-                dict(responseId='g_cu', modelVersion='gemini-2.5-flash',
-                     candidates=[dict(content=dict(role='model', parts=[dict(text='{"tool":"finish","answer":"bad","basis":"b"}')]),
-                                      finishReason='STOP')],
-                     usageMetadata=dict(promptTokenCount=20, candidatesTokenCount=6)),
-                dict(responseId='g_cu', modelVersion='gemini-2.5-flash',
-                     usageMetadata=dict(promptTokenCount=1, candidatesTokenCount=0)),
-            )
         # Conflicting trailing Completions usage-only chunks: {20, 6} then {1, 0}
         txt = json.dumps(dict(tool='finish', answer='Must NOT accept', basis='b'))
         return 200, 'text/event-stream', sse(
@@ -1816,24 +1788,9 @@ def test_conflicting_trailing_usage(root, work, home, code_sys):
         cu_stop = _stopped(cu_j)
         assert cu_stop['usage'] == _usage(20, 6), cu_stop
 
-        r_gcu = _worker(srv, code_sys, 'google/gemini-2.5-flash', GEMINI, expected=44)
-        gcu_metas = _metadata(r_gcu)
-        assert gcu_metas == [_usage(20, 6)], gcu_metas
-        _assert_stream_rejected(_stream(srv, GEMINI, model='google/gemini-2.5-flash'))
-
 
 def test_invalid_cached_tokens(code_sys):
     def handler(req, _n):
-        path = req['path']
-        if ':streamGenerateContent' in path or req['headers'].get('x-goog-api-key'):
-            if 'gemini-2.0-flash' in path:
-                # Gemini cachedContentTokenCount > promptTokenCount -> must fail 44
-                return 200, 'text/event-stream', sse(
-                    dict(responseId='g_badc', modelVersion='gemini-2.0-flash',
-                         candidates=[dict(content=dict(role='model', parts=[dict(text='{"tool":"finish","answer":"a","basis":"b"}')]),
-                                          finishReason='STOP')],
-                         usageMetadata=dict(promptTokenCount=20, candidatesTokenCount=6, cachedContentTokenCount=999)),
-                )
         m = req['body']['model']
         if m == 'bad-cache-init':
             # Initial impossible cached_tokens > prompt_tokens -> must fail 44
@@ -1860,8 +1817,6 @@ def test_invalid_cached_tokens(code_sys):
         r_bc2 = _worker(srv, code_sys, 'llama.cpp/bad-cache-trail', _llama(srv.port), expected=44)
         bc2_metas = _metadata(r_bc2)
         assert bc2_metas == [_usage(20, 6)], bc2_metas
-        r_bc3 = _worker(srv, code_sys, 'google/gemini-2.0-flash', GEMINI, expected=44)
-        assert 'usage' not in r_bc3.stdout, (r_bc3.returncode, r_bc3.stdout)
 
 
 def test_groq_nested_usage(code_sys):
@@ -1957,78 +1912,43 @@ def test_usage_across_completions_chunks(code_sys):
         assert _last(r_cc4)['response']['usage'] == _usage(20, 6, 4)
 
 
-def test_conflicting_partial_usage(code_sys):
-    branches = {}
+def _usage_pair(srv, code_sys, model, env, expected=0):
+    # Neither the worker nor direct text mode may silently repeat a billable request.
+    pro = model == 'google/gemini-2.5-pro'
+    before = len(srv.requests)
+    worker = _worker(srv, code_sys, model, env, thinking='medium' if pro else 'none', expected=expected)
+    assert len(srv.requests) == before + 1
+    options = dict(thinking='low', max_output_tokens=2048) if pro else {}
+    stream = _stream(srv, env, model=model, **options)
+    assert len(srv.requests) == before + 2
+    return worker, stream
 
+
+def test_anthropic_conflicting_partial_usage(code_sys):
     def handler(req, _n):
-        path = req['path']
-        body = req['body'] or {}
-        if '/v1/messages' in path or req['headers'].get('x-api-key'):
-            m = body.get('model', '')
-            if m == 'claude-opus-4-6':
-                branches['m_pc2'] = branches.get('m_pc2', 0) + 1
-                # Anthropic ordering 2: partial input=99 then conflicting input=20 + output=6
-                return 200, 'text/event-stream', sse(
-                    dict(type='message_start', message=dict(id='m_pc2', role='assistant', model=m,
-                                                            usage=dict(input_tokens=20, output_tokens=0))),
-                    dict(type='content_block_start', index=0, content_block=dict(type='text', text='{"tool":"finish","answer":"bad","basis":"b"}')),
-                    dict(type='content_block_stop', index=0),
-                    dict(type='message_delta', delta=dict(stop_reason='end_turn'), usage=dict(input_tokens=99)),
-                    dict(type='message_delta', delta=dict(), usage=dict(input_tokens=20, output_tokens=6)),
-                    dict(type='message_stop'),
-                )
-            branches['m_pc1'] = branches.get('m_pc1', 0) + 1
-            # Anthropic ordering 1: complete {20, 6} then conflicting input-only {input_tokens: 99}
-            return 200, 'text/event-stream', sse(
-                dict(type='message_start', message=dict(id='m_pc1', role='assistant', model=m,
-                                                        usage=dict(input_tokens=20, output_tokens=0))),
-                dict(type='content_block_start', index=0, content_block=dict(type='text', text='{"tool":"finish","answer":"bad","basis":"b"}')),
-                dict(type='content_block_stop', index=0),
-                dict(type='message_delta', delta=dict(stop_reason='end_turn'), usage=dict(output_tokens=6)),
-                dict(type='message_delta', delta=dict(), usage=dict(input_tokens=99)),
-                dict(type='message_stop'),
-            )
-        if ':streamGenerateContent' in path or req['headers'].get('x-goog-api-key'):
-            if 'gemini-2.5-pro' in path:
-                branches['g_pc2'] = branches.get('g_pc2', 0) + 1
-                # Gemini ordering 2: partial candidates=9 then conflicting {prompt: 20, candidates: 6}
-                return 200, 'text/event-stream', sse(
-                    dict(responseId='g_pc2', modelVersion='gemini-2.5-pro',
-                         candidates=[dict(content=dict(role='model', parts=[dict(text='{"tool":"finish","answer":"bad","basis":"b"}')]),
-                                          finishReason='STOP')],
-                         usageMetadata=dict(candidatesTokenCount=9)),
-                    dict(responseId='g_pc2', modelVersion='gemini-2.5-pro',
-                         usageMetadata=dict(promptTokenCount=20, candidatesTokenCount=6)),
-                )
-            branches['g_pc1'] = branches.get('g_pc1', 0) + 1
-            # Gemini ordering 1: complete {20, 6} then partial conflicting {candidates: 9}
-            return 200, 'text/event-stream', sse(
-                dict(responseId='g_pc1', modelVersion='gemini-2.5-flash',
-                     candidates=[dict(content=dict(role='model', parts=[dict(text='{"tool":"finish","answer":"bad","basis":"b"}')]),
-                                      finishReason='STOP')],
-                     usageMetadata=dict(promptTokenCount=20, candidatesTokenCount=6)),
-                dict(responseId='g_pc1', modelVersion='gemini-2.5-flash',
-                     usageMetadata=dict(candidatesTokenCount=9)),
-            )
+        assert req['body']['model'] == model.split('/', 1)[1]
+        return 200, 'text/event-stream', sse(
+            dict(type='message_start', message=dict(id='m', role='assistant', model=req['body']['model'],
+                                                    usage=dict(input_tokens=20, output_tokens=0))),
+            dict(type='content_block_start', index=0, content_block=dict(type='text', text='bad')),
+            dict(type='content_block_stop', index=0),
+            dict(type='message_delta', delta=dict(stop_reason='end_turn'), usage=first),
+            dict(type='message_delta', delta=dict(), usage=last),
+            dict(type='message_stop'),
+        )
 
     with LocalServer(handler) as srv:
-        for model, env in [('google/gemini-2.5-flash', GEMINI), ('anthropic/claude-sonnet-4-6', ANTHROPIC)]:
-            result = _worker(srv, code_sys, model, env, expected=44)
-            assert 'response.completed' not in result.stdout, result.stdout
-            assert _metadata(result) == [_usage(20, 6)], result.stdout
-            _assert_stream_rejected(_stream(srv, env, model=model))
+        first, last = dict(output_tokens=6), dict(input_tokens=99)
+        model = 'anthropic/claude-sonnet-4-6'
+        result, stream = _usage_pair(srv, code_sys, model, ANTHROPIC, expected=44)
+        assert 'response.completed' not in result.stdout and _metadata(result) == [_usage(20, 6)], result.stdout
+        _assert_stream_rejected(stream)
 
-        # If the conflicting partial arrives first there is no valid usage to retain.
-        pro = 'google/gemini-2.5-pro'
-        opus = 'anthropic/claude-opus-4-6'
-        result = _worker(srv, code_sys, pro, GEMINI, thinking='medium', expected=44)
+        first, last = dict(input_tokens=99), dict(input_tokens=20, output_tokens=6)
+        model = 'anthropic/claude-opus-4-6'
+        result, stream = _usage_pair(srv, code_sys, model, ANTHROPIC, expected=44)
         assert 'usage' not in result.stdout, result.stdout
-        _assert_stream_rejected(_stream(srv, GEMINI, model=pro, thinking='low', max_output_tokens=2048))
-        result = _worker(srv, code_sys, opus, ANTHROPIC, expected=44)
-        assert 'usage' not in result.stdout, result.stdout
-        _assert_stream_rejected(_stream(srv, ANTHROPIC, model=opus))
-
-        assert branches == dict(g_pc1=2, g_pc2=2, m_pc1=2, m_pc2=2), branches
+        _assert_stream_rejected(stream)
 
 
 def test_error_frame_billing(code_sys):
@@ -2068,95 +1988,61 @@ def test_error_frame_billing(code_sys):
                 assert not _metadata(result) and 'response.completed' not in result.stdout
 
 
-def test_gemini_truncated_totals(code_sys):
-    def handler(req, _n):
-        thought = dict(content=dict(parts=[dict(text='reason', thought=True)]), finishReason='MAX_TOKENS')
-        return 200, 'text/event-stream', sse(
-            dict(modelVersion='gemini-2.5-flash', candidates=[thought], usageMetadata=first),
-            dict(usageMetadata=last))
-
-    partial = dict(promptTokenCount=20, thoughtsTokenCount=7)
-    with LocalServer(handler) as srv:
-        for total in (25, 33):
-            count = dict(totalTokenCount=total)
-            for first, last in [(partial, count), (count, partial), ({**partial, **count}, {})]:
-                result = _worker(srv, code_sys, 'google/gemini-2.5-flash', GEMINI, expected=44)
-                assert 'usage' not in result.stdout and 'response.completed' not in result.stdout
-
-
-def test_gemini_thought_totals(code_sys):
-    def handler(req, _n):
-        header = dict(responseId='thought-total', modelVersion='gemini-2.5-flash')
-        answer = dict(content=dict(role='model', parts=[dict(text='reason', thought=True), dict(text='ok')]),
-                      finishReason='STOP')
-        return 200, 'text/event-stream', sse(dict(**header, candidates=[answer], usageMetadata=counts),
-                                             *(dict(**header, usageMetadata=item) for item in tail))
-
-    model = 'google/gemini-2.5-flash'
+def test_gemini_usage_delivery(code_sys):
+    # Counter permutations live in gemini_usage_tests.blood. Exercise the two delivery contracts here.
+    flash, pro = 'google/gemini-2.5-flash', 'google/gemini-2.5-pro'
+    answer = dict(text='ok')
+    thought = dict(text='reason', thought=True)
     base = dict(promptTokenCount=20, candidatesTokenCount=6)
-    with LocalServer(handler) as srv:
-        for counts, tail in [(dict(**base, totalTokenCount=33), []),
-                             (base, [dict(totalTokenCount=33), dict(thoughtsTokenCount=7)])]:
-            result = _worker(srv, code_sys, model, GEMINI)
-            assert _metadata(result) == [_usage(20, 13)]
-            assert _last(result)['response']['usage'] == _usage(20, 13)
-            assert _last(_stream(srv, GEMINI, model=model, check=True))['usage'] == _usage(20, 13)
-        counts, tail = base, []
-        assert 'usage' not in _last(_worker(srv, code_sys, model, GEMINI))['response']
-        _assert_stream_rejected(_stream(srv, GEMINI, model=model))
-        counts = dict(**base, totalTokenCount=25)
-        _worker(srv, code_sys, model, GEMINI, expected=44)
-        _assert_stream_rejected(_stream(srv, GEMINI, model=model))
+    partial = dict(promptTokenCount=20, thoughtsTokenCount=7)
+    conflict = dict(candidatesTokenCount=9)
 
-
-def test_gemini_complementary_usage(code_sys):
-    branches = {}
+    def frames(parts, first, *tail, finish='STOP'):
+        candidate = dict(content=dict(role='model', parts=parts), finishReason=finish)
+        return [dict(candidates=[candidate], usageMetadata=first), *(dict(usageMetadata=item) for item in tail)]
 
     def handler(req, _n):
-        path = req['path']
-        assert ':streamGenerateContent' in req['path'] or req['headers'].get('x-goog-api-key'), req
-        txt = json.dumps(dict(tool='finish', answer='Gem comp ok', basis='b'))
-        if 'gemini-2.5-pro' in path:
-            branches['g_cm2'] = branches.get('g_cm2', 0) + 1
-            # Gemini ordering 2: {prompt: 20, candidates: 6} then {thoughts: 7} -> {20, 13}
-            return 200, 'text/event-stream', sse(
-                dict(responseId='g_cm2', modelVersion='gemini-2.5-pro',
-                     candidates=[dict(content=dict(role='model', parts=[dict(text=txt)]), finishReason='STOP')],
-                     usageMetadata=dict(promptTokenCount=20, candidatesTokenCount=6)),
-                dict(responseId='g_cm2', modelVersion='gemini-2.5-pro',
-                     usageMetadata=dict(thoughtsTokenCount=7)),
-            )
-        if 'gemini-2.0-flash' in path:
-            branches['g_inc'] = branches.get('g_inc', 0) + 1
-            # Gemini visible answer text + thought-only metadata (no candidatesTokenCount) -> no understated 7
-            return 200, 'text/event-stream', sse(
-                dict(responseId='g_inc', modelVersion='gemini-2.0-flash',
-                     candidates=[dict(content=dict(role='model', parts=[dict(text=txt)]), finishReason='STOP')],
-                     usageMetadata=dict(promptTokenCount=20, thoughtsTokenCount=7)),
-            )
-        branches['g_cm1'] = branches.get('g_cm1', 0) + 1
-        # Gemini ordering 1: {prompt: 20, thoughts: 7} then {candidates: 6} -> {20, 13}
-        return 200, 'text/event-stream', sse(
-            dict(responseId='g_cm1', modelVersion='gemini-2.5-flash',
-                 candidates=[dict(content=dict(role='model', parts=[dict(text=txt)]), finishReason='STOP')],
-                 usageMetadata=dict(promptTokenCount=20, thoughtsTokenCount=7)),
-            dict(responseId='g_cm1', modelVersion='gemini-2.5-flash',
-                 usageMetadata=dict(candidatesTokenCount=6)),
-        )
+        version = model.split('/', 1)[1]
+        assert f'/{version}:streamGenerateContent' in req['path'], req
+        if chunks[0]['candidates'][0]['finishReason'] == 'MAX_TOKENS':
+            return 200, 'text/event-stream', sse(dict(modelVersion=version, **chunks[0]), *chunks[1:])
+        head = dict(responseId='g', modelVersion=version)
+        return 200, 'text/event-stream', sse(*(dict(**head, **item) for item in chunks))
 
     with LocalServer(handler) as srv:
-        for gm, th in [('google/gemini-2.5-flash', 'none'), ('google/gemini-2.5-pro', 'medium')]:
-            r_gm = _worker(srv, code_sys, gm, GEMINI, thinking=th)
-            assert _last(r_gm)['response']['usage'] == _usage(20, 13)
-        r_gm1_s = _stream(srv, GEMINI, model='google/gemini-2.5-flash', check=True)
-        assert _last(r_gm1_s)['usage'] == _usage(20, 13)
-        r_gm2_s = _stream(srv, GEMINI, model='google/gemini-2.5-pro', thinking='low', max_output_tokens=2048,
-                          check=True)
-        assert _last(r_gm2_s)['usage'] == _usage(20, 13)
-        r_ginc = _worker(srv, code_sys, 'google/gemini-2.0-flash', GEMINI)
-        assert 'usage' not in _last(r_ginc)['response']
-        _assert_stream_rejected(_stream(srv, GEMINI, model='google/gemini-2.0-flash'))
-        assert branches == dict(g_cm1=2, g_cm2=2, g_inc=2), branches
+        # Each row specifies the exact sequence of attributable output counts, not just the final value.
+        for model, chunks, outputs in [
+            (flash, frames([answer], base, base), [6]),
+            (flash, frames([answer], partial, dict(candidatesTokenCount=6)), [13]),
+            (pro, frames([answer], base, dict(thoughtsTokenCount=7)), [6, 13]),
+            (flash, frames([thought, answer], dict(**base, totalTokenCount=33)), [13]),
+            (flash, frames([thought, answer], base, dict(totalTokenCount=33), dict(thoughtsTokenCount=7)), [13]),
+        ]:
+            result, stream = _usage_pair(srv, code_sys, model, GEMINI)
+            usage = [_usage(20, n) for n in outputs]
+            assert _metadata(result) == usage and _last(result)['response']['usage'] == usage[-1]
+            assert stream.returncode == 0 and _last(stream)['usage'] == usage[-1], stream.stderr
+
+        # Worker answers can omit unknown usage; text streams cannot succeed without it.
+        for model, chunks in [('google/gemini-2.0-flash', frames([answer], partial)),
+                              (flash, frames([thought, answer], base))]:
+            result, stream = _usage_pair(srv, code_sys, model, GEMINI)
+            assert 'usage' not in _last(result)['response'] and not _metadata(result)
+            _assert_stream_rejected(stream)
+
+        for model, chunks, retained in [
+            (flash, frames([answer], base, dict(promptTokenCount=1, candidatesTokenCount=0)), [_usage(20, 6)]),
+            (flash, frames([answer], base, conflict), [_usage(20, 6)]),
+            ('google/gemini-2.0-flash', frames([answer], dict(**base, cachedContentTokenCount=999)), []),
+            (pro, frames([answer], conflict, base), []),
+            (flash, frames([thought, answer], dict(**base, totalTokenCount=25)), []),
+            (flash, frames([thought], partial, dict(totalTokenCount=33), finish='MAX_TOKENS'), []),
+        ]:
+            result, stream = _usage_pair(srv, code_sys, model, GEMINI, expected=44)
+            assert 'response.completed' not in result.stdout and _metadata(result) == retained, result.stdout
+            if not retained:
+                assert 'usage' not in result.stdout, result.stdout
+            _assert_stream_rejected(stream)
 
 
 def test_anthropic_cache_and_counter_limits(code_sys):
@@ -2876,16 +2762,14 @@ if __name__ == '__main__':
         test_intermediate_usage_is_not_final(code_sys)
         test_openai_metadata_is_not_terminal_usage()
         test_identical_trailing_usage(home, code_sys)
-        test_conflicting_trailing_usage(root, work, home, code_sys)
+        test_conflicting_trailing_usage(root, work, home)
         test_invalid_cached_tokens(code_sys)
         test_groq_nested_usage(code_sys)
         test_dual_usage_fields(code_sys)
         test_usage_across_completions_chunks(code_sys)
-        test_conflicting_partial_usage(code_sys)
+        test_anthropic_conflicting_partial_usage(code_sys)
         test_error_frame_billing(code_sys)
-        test_gemini_truncated_totals(code_sys)
-        test_gemini_thought_totals(code_sys)
-        test_gemini_complementary_usage(code_sys)
+        test_gemini_usage_delivery(code_sys)
         test_anthropic_cache_and_counter_limits(code_sys)
         test_anthropic_initial_content(code_sys)
         test_gemini_signed_reasoning(code_sys)

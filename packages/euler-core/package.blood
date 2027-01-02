@@ -2,7 +2,7 @@ Package {
     name: "euler_core"
     version: "0.1.0-alpha.3"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
-    ffi: Ffi { symbols: ["flistxattr", "fgetxattr", "faccessat", "tcflush"] }
+    ffi: Ffi { symbols: ["flistxattr", "fgetxattr", "faccessat"] }
     deps: [
         Dep { name: "euler_ai", source: .Path { path: "../euler-ai" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "jsonrpc", source: .Blood }
